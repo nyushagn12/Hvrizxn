@@ -227,6 +227,32 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     return [out componentsJoinedByString:@"/"] ?: @"";
 }
 
+static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
+    if (!field.length) return @[];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *raw in [field componentsSeparatedByString:@","]) {
+        NSString *piece = [raw stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!piece.length) continue;
+        // Alternatives: take the first alternative for availability reporting.
+        NSArray *alts = [piece componentsSeparatedByString:@"|"];
+        for (NSString *alt in alts) {
+            NSString *clean = [alt stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet];
+            NSRange paren = [clean rangeOfString:@"("];
+            if (paren.location != NSNotFound)
+                clean = [[clean substringToIndex:paren.location]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSRange colon = [clean rangeOfString:@":"];
+            if (colon.location != NSNotFound)
+                clean = [clean substringToIndex:colon.location];
+            if (clean.length) [names addObject:clean];
+            break;
+        }
+    }
+    return names;
+}
+
 @implementation TCDeb {
     NSString *_lastSimpleError;
 }
@@ -595,32 +621,6 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         [out addObject:p];
     }
     return out;
-}
-
-static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
-    if (!field.length) return @[];
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (NSString *raw in [field componentsSeparatedByString:@","]) {
-        NSString *piece = [raw stringByTrimmingCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!piece.length) continue;
-        // Alternatives: take the first alternative for availability reporting.
-        NSArray *alts = [piece componentsSeparatedByString:@"|"];
-        for (NSString *alt in alts) {
-            NSString *clean = [alt stringByTrimmingCharactersInSet:
-                NSCharacterSet.whitespaceCharacterSet];
-            NSRange paren = [clean rangeOfString:@"("];
-            if (paren.location != NSNotFound)
-                clean = [[clean substringToIndex:paren.location]
-                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            NSRange colon = [clean rangeOfString:@":"];
-            if (colon.location != NSNotFound)
-                clean = [clean substringToIndex:colon.location];
-            if (clean.length) [names addObject:clean];
-            break;
-        }
-    }
-    return names;
 }
 
 - (NSArray<NSString *> *)missingDependenciesForPackage:(TCDebPackage *)pkg {

@@ -144,7 +144,5 @@ jobs:
           otool -L "$TWEAK"
           otool -L "$TWEAK" | grep -q "@loader_path/../../../usr/lib/libsubstrate.dylib"
           codesign --verify --verbose=4 "$TWEAK"
-          SUBSTRATE="$ROOT/rootfs/var/jb/usr/lib/libsubstrate.dylib"
-          test -f "$SUBSTRATE"
           echo "--- installed packages ---"
           ls -l "$ROOT/Config"

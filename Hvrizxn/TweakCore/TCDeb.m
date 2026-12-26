@@ -1142,7 +1142,13 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         if ([ext isEqualToString:@"dylib"] ||
             [rel containsString:@"DynamicLibraries"] || [rel containsString:@"TweakInject"]) {
             NSDictionary *inspect = TCTrustInspectDylib(absPath);
-            if (inspect) {
+            if (!inspect) {
+                if ([ext isEqualToString:@"dylib"])
+                    [warnings addObject:[NSString stringWithFormat:
+                        @"%@ is not a recognized 64-bit arm64 Mach-O dylib.", rel]];
+                continue;
+            }
+            {
                 [dylibs addObject:rel];
                 NSError *rewriteError = nil;
                 if (!TCTrustRewriteDependencies(absPath, rel, staging, &rewriteError))
@@ -1167,9 +1173,6 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
                 if (![fm fileExistsAtPath:[staging stringByAppendingPathComponent:plist]])
                     [warnings addObject:[NSString stringWithFormat:
                         @"%@ has no filter plist; TweakCore will treat it as global.", rel]];
-            } else {
-                [warnings addObject:[NSString stringWithFormat:
-                    @"%@ is not a recognized 64-bit arm64 Mach-O dylib.", rel]];
             }
         }
     }

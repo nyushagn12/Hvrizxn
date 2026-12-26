@@ -3,6 +3,9 @@
 #import <string.h>
 #import "Compression/xz/xz.h"
 #import "Compression/zstd/zstd.h"
+#import "Compression/bzip2/bzlib.h"
+#import "Compression/lz4/lz4frame.h"
+#import "Compression/lz4/lz4.h"
 
 FOUNDATION_EXPORT NSData * _Nullable TCGunzipData(NSData *data, NSError **error);
 
@@ -129,6 +132,93 @@ static NSData *TCLZMADecompress(NSData *data, NSError **error) {
     return nil;
 }
 
+
+NSString *TCArchiveCompressionName(NSData *data) {
+    if (!data.length) return @"empty";
+    const uint8_t *b = data.bytes;
+    if (data.length >= 2 && b[0] == 0x1f && b[1] == 0x8b) return @"gzip";
+    if (data.length >= 6 && b[0] == 0xfd && b[1] == 0x37 &&
+        b[2] == 0x7a && b[3] == 0x58 && b[4] == 0x5a && b[5] == 0x00) return @"xz";
+    if (data.length >= 4 && b[0] == 0x28 && b[1] == 0xb5 &&
+        b[2] == 0x2f && b[3] == 0xfd) return @"zstd";
+    if (data.length >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h') return @"bzip2";
+    if (data.length >= 4 && b[0] == 0x04 && b[1] == 0x22 &&
+        b[2] == 0x4d && b[3] == 0x18) return @"lz4";
+    if (data.length >= 3 && b[0] == 0x5d && b[1] == 0x00 && b[2] == 0x00) return @"lzma";
+    if (TCDataLooksLikeTar(data)) return @"tar";
+    return @"unknown";
+}
+
+BOOL TCDataIsSupportedArchive(NSData *data) {
+    NSString *name = TCArchiveCompressionName(data);
+    return !([name isEqualToString:@"empty"] || [name isEqualToString:@"unknown"]);
+}
+
+static NSData *TCBzip2Decompress(NSData *data, NSError **error) {
+    unsigned int capacity = 1U << 20;
+    while (capacity <= (256U << 20)) {
+        char *out = malloc(capacity);
+        if (!out) break;
+        unsigned int destLen = capacity;
+        int rc = BZ2_bzBuffToBuffDecompress(out, &destLen,
+            (char *)data.bytes, (unsigned int)data.length, 0, 0);
+        if (rc == BZ_OK) {
+            NSData *result = [NSData dataWithBytes:out length:destLen];
+            free(out);
+            return result;
+        }
+        free(out);
+        if (rc != BZ_OUTBUFF_FULL) {
+            if (error) *error = TCCompError(50,
+                [NSString stringWithFormat:@"bzip2 decode failed (%d)", rc]);
+            return nil;
+        }
+        capacity *= 2;
+    }
+    if (error) *error = TCCompError(51, @"bzip2 output too large");
+    return nil;
+}
+
+static NSData *TCLZ4Decompress(NSData *data, NSError **error) {
+    LZ4F_dctx *dctx = NULL;
+    if (LZ4F_isError(LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION)) || !dctx) {
+        if (error) *error = TCCompError(60, @"lz4 context init failed");
+        return nil;
+    }
+    NSMutableData *output = [NSMutableData data];
+    const uint8_t *src = data.bytes;
+    size_t srcSize = data.length, srcPos = 0;
+    uint8_t *chunk = malloc(1 << 20);
+    if (!chunk) {
+        LZ4F_freeDecompressionContext(dctx);
+        if (error) *error = TCCompError(61, @"lz4 output allocation failed");
+        return nil;
+    }
+    size_t ret = 1;
+    while (srcPos < srcSize) {
+        size_t dstSize = 1 << 20;
+        size_t srcStep = srcSize - srcPos;
+        ret = LZ4F_decompress(dctx, chunk, &dstSize, src + srcPos, &srcStep, NULL);
+        if (LZ4F_isError(ret)) break;
+        if (dstSize) [output appendBytes:chunk length:dstSize];
+        srcPos += srcStep;
+        if (output.length > (256U << 20)) { ret = (size_t)-1; break; }
+        if (ret == 0 && srcPos < srcSize) {
+            // concatenated frames
+            LZ4F_resetDecompressionContext(dctx);
+        }
+    }
+    free(chunk);
+    LZ4F_freeDecompressionContext(dctx);
+    if (LZ4F_isError(ret) || ret != 0) {
+        if (error) *error = TCCompError(62,
+            [NSString stringWithFormat:@"lz4 decode failed: %s",
+                LZ4F_isError(ret) ? LZ4F_getErrorName(ret) : "truncated"]);
+        return nil;
+    }
+    return output;
+}
+
 NSData *TCDecompressArchivePayload(NSData *data, NSError **error) {
     if (!data.length) {
         if (error) *error = TCCompError(1, @"empty archive payload");
@@ -146,10 +236,11 @@ NSData *TCDecompressArchivePayload(NSData *data, NSError **error) {
     if (TCDataLooksLikeTar(data)) return data;
     if (data.length >= 3 && b[0] == 0x5d && b[1] == 0x00 && b[2] == 0x00)
         return TCLZMADecompress(data, error);
-    if (data.length >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h') {
-        if (error) *error = TCCompError(40, @"bzip2 archives are not supported");
-        return nil;
-    }
+    if (data.length >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h')
+        return TCBzip2Decompress(data, error);
+    if (data.length >= 4 && b[0] == 0x04 && b[1] == 0x22 &&
+        b[2] == 0x4d && b[3] == 0x18)
+        return TCLZ4Decompress(data, error);
     if (error) *error = TCCompError(41, @"unrecognized archive compression");
     return nil;
 }

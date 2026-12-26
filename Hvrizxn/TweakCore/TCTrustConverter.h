@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// not modify kernel/SPTM state and does not bypass SPTM; it makes the dylib
 /// a properly self-signed Mach-O so loaders that accept ad-hoc code accept it.
 FOUNDATION_EXPORT BOOL TCTrustConvertDylib(NSString *path, NSError **error);
+FOUNDATION_EXPORT BOOL TCTrustVerifyDylib(NSString *path, NSError **error);
 FOUNDATION_EXPORT NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path);
 
 NS_ASSUME_NONNULL_END

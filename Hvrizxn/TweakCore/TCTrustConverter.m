@@ -2,14 +2,15 @@
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <string.h>
+#import <stdlib.h>
 
 static NSError *TCTrustError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.TrustConverter" code:code
         userInfo:@{NSLocalizedDescriptionKey: message ?: @"trust conversion failed"}];
 }
 
-static uint32_t TCSwap32(uint32_t v) { return OSSwapBigToHostInt32(v); }
 static void TCWriteBE32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
@@ -17,18 +18,22 @@ static void TCWriteBE32(uint8_t *p, uint32_t v) {
 static void TCWriteBE64(uint8_t *p, uint64_t v) {
     for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (56 - i * 8));
 }
+static uint32_t TCReadBE32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+static uint64_t TCReadBE64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];
+    return v;
+}
 
-static void TCSHA256(const uint8_t *data, size_t len, uint8_t out[32]);
-
-// Small self-contained SHA-256 implementation so the converter also works on
-// platforms where CommonCrypto is unavailable.
 typedef struct {
     uint32_t state[8];
     uint64_t bitlen;
     uint8_t buffer[64];
     size_t bufferLen;
 } TCSHA256Ctx;
-
 static const uint32_t TCSHA256K[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -105,32 +110,22 @@ static void TCSHA256Final(TCSHA256Ctx *c, uint8_t out[32]) {
 static void TCSHA256(const uint8_t *data, size_t len, uint8_t out[32]) {
     TCSHA256Ctx c; TCSHA256Init(&c); TCSHA256Update(&c, data, len); TCSHA256Final(&c, out);
 }
-
 static uint64_t TCPageAlign(uint64_t v, uint64_t page) { return (v + page - 1) & ~(page - 1); }
 
-BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
-    NSMutableData *mach = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
-    if (!mach) return NO;
+// Rewrites a thin 64-bit Mach-O as an ad-hoc signed binary.
+static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **error) {
     if (mach.length < sizeof(struct mach_header_64)) {
         if (error) *error = TCTrustError(1, @"file is too small to be a Mach-O dylib");
         return NO;
     }
-    const struct mach_header_64 *mh = mach.bytes;
-    if (mh->magic == FAT_MAGIC || mh->magic == FAT_CIGAM ||
-        mh->magic == FAT_MAGIC_64 || mh->magic == FAT_CIGAM_64) {
-        if (error) *error = TCTrustError(2,
-            @"fat/universal binary: extract the arm64e slice first");
-        return NO;
-    }
+    struct mach_header_64 *mh = mach.mutableBytes;
     if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) {
-        if (error) *error = TCTrustError(3,
-            @"not a 64-bit arm64/arm64e Mach-O dylib");
+        if (error) *error = TCTrustError(3, @"not a 64-bit arm64/arm64e Mach-O");
         return NO;
     }
     if (mh->filetype != MH_DYLIB && mh->filetype != MH_BUNDLE &&
         mh->filetype != MH_EXECUTE) {
-        if (error) *error = TCTrustError(4,
-            @"unsupported Mach-O file type (expected dylib/bundle)");
+        if (error) *error = TCTrustError(4, @"unsupported Mach-O file type");
         return NO;
     }
     uint32_t ncmds = mh->ncmds;
@@ -140,36 +135,31 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
         return NO;
     }
     uint64_t firstSectionOffset = UINT64_MAX;
-    struct linkedit_data_command *codeSig = NULL;
-    struct segment_command_64 *linkedit = NULL;
+    BOOL hasCodeSig = NO;
+    uint64_t existingDataoff = 0;
     size_t offset = sizeof(struct mach_header_64);
     for (uint32_t i = 0; i < ncmds; ++i) {
         if (offset + sizeof(struct load_command) > mach.length) break;
         const struct load_command *lc = (const struct load_command *)((const uint8_t *)mach.bytes + offset);
-        if (lc->cmdsize < sizeof(struct load_command) ||
-            offset + lc->cmdsize > mach.length) {
+        if (lc->cmdsize < sizeof(struct load_command) || offset + lc->cmdsize > mach.length) {
             if (error) *error = TCTrustError(6, @"corrupt load command");
             return NO;
         }
         if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg =
-                (const struct segment_command_64 *)lc;
-            if (strncmp(seg->segname, "__LINKEDIT", 16) == 0)
-                linkedit = (struct segment_command_64 *)lc;
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
             const struct section_64 *sects = (const struct section_64 *)(lc + 1);
-            for (uint32_t s = 0; s < seg->nsects; ++s) {
+            for (uint32_t s = 0; s < seg->nsects; ++s)
                 if (sects[s].offset > 0 && sects[s].offset < firstSectionOffset)
                     firstSectionOffset = sects[s].offset;
-            }
         } else if (lc->cmd == LC_CODE_SIGNATURE) {
-            codeSig = (struct linkedit_data_command *)lc;
+            const struct linkedit_data_command *sig = (const struct linkedit_data_command *)lc;
+            hasCodeSig = YES;
+            existingDataoff = sig->dataoff;
         }
         offset += lc->cmdsize;
     }
     if (firstSectionOffset == UINT64_MAX) firstSectionOffset = mach.length;
-
-    // If there is no LC_CODE_SIGNATURE, add one into the header padding.
-    if (!codeSig) {
+    if (!hasCodeSig) {
         size_t lcEnd = sizeof(struct mach_header_64) + sizeofcmds;
         size_t needed = sizeof(struct linkedit_data_command);
         if (lcEnd + needed > firstSectionOffset) {
@@ -180,38 +170,28 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
         struct linkedit_data_command newLc = {0};
         newLc.cmd = LC_CODE_SIGNATURE;
         newLc.cmdsize = sizeof(newLc);
-        newLc.dataoff = 0;
-        newLc.datasize = 0;
         [mach replaceBytesInRange:NSMakeRange(lcEnd, needed) withBytes:&newLc];
         struct mach_header_64 *h = mach.mutableBytes;
         h->ncmds = ncmds + 1;
         h->sizeofcmds = sizeofcmds + (uint32_t)needed;
-        codeSig = NULL;
-        // Locate the command we just wrote.
-        codeSig = (struct linkedit_data_command *)((uint8_t *)mach.mutableBytes + lcEnd);
     }
-
-    // Signature will live at the old signature offset when present, otherwise
-    // after the current file contents rounded to a 16-byte boundary.
-    uint64_t dataoff = codeSig->dataoff ? codeSig->dataoff : TCPageAlign(mach.length, 16);
-    if (dataoff > mach.length) {
+    uint64_t dataoff = existingDataoff ? existingDataoff : TCPageAlign(mach.length, 16);
+    if (dataoff > mach.length && existingDataoff) {
         if (error) *error = TCTrustError(8, @"invalid existing code signature offset");
         return NO;
     }
+    if (dataoff > mach.length) dataoff = mach.length;
     [mach setLength:(NSUInteger)dataoff];
-    uint64_t codeLimit = dataoff;
-
-    // Re-fetch the code signature and __LINKEDIT pointers after resizing.
+    // Re-scan pointers after mutation.
     struct linkedit_data_command *sigCmd = NULL;
-    linkedit = NULL;
+    struct segment_command_64 *linkedit = NULL;
+    const struct mach_header_64 *hdr = mach.bytes;
     size_t scan = sizeof(struct mach_header_64);
-    const struct mach_header_64 *scanHdr = mach.bytes;
-    for (uint32_t i = 0; i < scanHdr->ncmds; ++i) {
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
         if (scan + sizeof(struct load_command) > mach.length) break;
         struct load_command *lc = (struct load_command *)((uint8_t *)mach.mutableBytes + scan);
         if (lc->cmdsize < sizeof(struct load_command) || scan + lc->cmdsize > mach.length) break;
-        if (lc->cmd == LC_CODE_SIGNATURE)
-            sigCmd = (struct linkedit_data_command *)lc;
+        if (lc->cmd == LC_CODE_SIGNATURE) sigCmd = (struct linkedit_data_command *)lc;
         else if (lc->cmd == LC_SEGMENT_64) {
             struct segment_command_64 *seg = (struct segment_command_64 *)lc;
             if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) linkedit = seg;
@@ -219,11 +199,10 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
         scan += lc->cmdsize;
     }
     if (!sigCmd) {
-        if (error) *error = TCTrustError(9, @"LC_CODE_SIGNATURE vanished");
+        if (error) *error = TCTrustError(9, @"LC_CODE_SIGNATURE missing");
         return NO;
     }
-    // Build identifier from the dylib filename.
-    NSString *identifier = path.lastPathComponent ?: @"tweakcore.dylib";
+    uint64_t codeLimit = dataoff;
     if (!identifier.length) identifier = @"tweakcore.dylib";
     NSData *identData = [identifier dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t identOffset = 0x58;
@@ -232,15 +211,14 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
     uint32_t nCodeSlots = (uint32_t)((codeLimit + pageSize - 1) / pageSize);
     if (nCodeSlots == 0) nCodeSlots = 1;
     uint32_t cdLength = hashOffset + nCodeSlots * 32;
-    uint32_t superLength = 12 + 8 + cdLength; // superblob + one blob index
+    uint32_t superLength = 12 + 8 + cdLength;
     NSMutableData *sig = [NSMutableData dataWithLength:superLength];
     uint8_t *s = sig.mutableBytes;
-    // CS_SuperBlob
     TCWriteBE32(s + 0, 0xfade0cc0);
     TCWriteBE32(s + 4, superLength);
     TCWriteBE32(s + 8, 1);
     TCWriteBE32(s + 12, 0); // CSSLOT_CODEDIRECTORY
-    TCWriteBE32(s + 16, 20); // offset to CodeDirectory
+    TCWriteBE32(s + 16, 20);
     uint8_t *cd = s + 20;
     TCWriteBE32(cd + 0, 0xfade0c02);
     TCWriteBE32(cd + 4, cdLength);
@@ -251,18 +229,18 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
     TCWriteBE32(cd + 24, 0);
     TCWriteBE32(cd + 28, nCodeSlots);
     TCWriteBE32(cd + 32, (uint32_t)codeLimit);
-    cd[36] = 32; // hashSize
-    cd[37] = 2;  // hashType = SHA-256
-    cd[38] = 0;  // platform
-    cd[39] = 12; // pageSize = 2^12
-    TCWriteBE32(cd + 40, 0); // spare2
-    TCWriteBE32(cd + 44, 0); // scatterOffset
-    TCWriteBE32(cd + 48, 0); // teamOffset
-    TCWriteBE32(cd + 52, 0); // spare3
-    TCWriteBE64(cd + 56, 0); // codeLimit64
-    TCWriteBE64(cd + 64, 0); // execSegBase
-    TCWriteBE64(cd + 72, 0); // execSegLimit
-    TCWriteBE64(cd + 80, 0); // execSegFlags
+    cd[36] = 32;
+    cd[37] = 2;  // SHA-256
+    cd[38] = 0;
+    cd[39] = 12; // 4096-byte pages
+    TCWriteBE32(cd + 40, 0);
+    TCWriteBE32(cd + 44, 0);
+    TCWriteBE32(cd + 48, 0);
+    TCWriteBE32(cd + 52, 0);
+    TCWriteBE64(cd + 56, 0);
+    TCWriteBE64(cd + 64, 0);
+    TCWriteBE64(cd + 72, 0);
+    TCWriteBE64(cd + 80, 0);
     memcpy(cd + identOffset, identData.bytes, identData.length);
     cd[identOffset + identData.length] = 0;
     for (uint32_t i = 0; i < nCodeSlots; ++i) {
@@ -272,26 +250,309 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
         TCSHA256((const uint8_t *)mach.bytes + pageOff, pageLen, digest);
         memcpy(cd + hashOffset + i * 32, digest, 32);
     }
-
-    // Update LC_CODE_SIGNATURE and __LINKEDIT.
     sigCmd->dataoff = (uint32_t)dataoff;
     sigCmd->datasize = (uint32_t)sig.length;
     [mach appendData:sig];
+    // Re-scan __LINKEDIT after append to keep pointer valid.
+    linkedit = NULL;
+    hdr = mach.bytes;
+    scan = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        if (scan + sizeof(struct load_command) > mach.length) break;
+        struct load_command *lc = (struct load_command *)((uint8_t *)mach.mutableBytes + scan);
+        if (lc->cmdsize < sizeof(struct load_command) || scan + lc->cmdsize > mach.length) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) linkedit = seg;
+        }
+        scan += lc->cmdsize;
+    }
     if (linkedit) {
         linkedit->filesize = (uint64_t)mach.length - linkedit->fileoff;
         linkedit->vmsize = TCPageAlign(linkedit->filesize, 0x4000);
     }
-    if (![mach writeToFile:path options:NSDataWritingAtomic error:error]) return NO;
     return YES;
 }
 
+static BOOL TCIsFatData(NSData *data) {
+    if (data.length < 8) return NO;
+    const uint8_t *b = data.bytes;
+    return b[0] == 0xca && b[1] == 0xfe && b[2] == 0xba &&
+           (b[3] == 0xbe || b[3] == 0xbf);
+}
+
+// Sign every arm64/arm64e slice in a fat binary, keeping the fat layout.
+static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **error) {
+    if (mach.length < 8) {
+        if (error) *error = TCTrustError(10, @"truncated fat header");
+        return NO;
+    }
+    const uint8_t *b = mach.bytes;
+    BOOL is64 = b[3] == 0xbf;
+    uint32_t nfat = TCReadBE32(b + 4);
+    if (nfat == 0 || nfat > 32) {
+        if (error) *error = TCTrustError(11, @"invalid fat architecture count");
+        return NO;
+    }
+    size_t entrySize = is64 ? 32 : 20;
+    size_t tableEnd = 8 + (size_t)nfat * entrySize;
+    if (tableEnd > mach.length) {
+        if (error) *error = TCTrustError(12, @"truncated fat architecture table");
+        return NO;
+    }
+    typedef struct { uint32_t cputype, cpusubtype, align; uint32_t offset32, size32; uint64_t offset64, size64; __unsafe_unretained NSMutableData *slice; } TCFatSlice;
+    TCFatSlice *slices = calloc(nfat, sizeof(TCFatSlice));
+    NSMutableArray<NSMutableData *> *keepAlive = [NSMutableArray arrayWithCapacity:nfat];
+    if (!slices) {
+        if (error) *error = TCTrustError(13, @"out of memory");
+        return NO;
+    }
+    for (uint32_t i = 0; i < nfat; ++i) {
+        const uint8_t *e = b + 8 + (size_t)i * entrySize;
+        slices[i].cputype = TCReadBE32(e);
+        slices[i].cpusubtype = TCReadBE32(e + 4);
+        if (is64) {
+            slices[i].offset64 = TCReadBE64(e + 8);
+            slices[i].size64 = TCReadBE64(e + 16);
+            slices[i].align = TCReadBE32(e + 24);
+        } else {
+            slices[i].offset32 = TCReadBE32(e + 8);
+            slices[i].size32 = TCReadBE32(e + 12);
+            slices[i].align = TCReadBE32(e + 16);
+        }
+        uint64_t off = is64 ? slices[i].offset64 : slices[i].offset32;
+        uint64_t sz = is64 ? slices[i].size64 : slices[i].size32;
+        if (off + sz > mach.length) {
+            free(slices);
+            if (error) *error = TCTrustError(14, @"fat slice out of bounds");
+            return NO;
+        }
+        NSMutableData *slice = [[NSMutableData alloc] initWithBytes:(const uint8_t *)mach.bytes + off
+                                                              length:(NSUInteger)sz];
+        slices[i].slice = slice;
+        [keepAlive addObject:slice];
+    }
+    BOOL modified = NO;
+    for (uint32_t i = 0; i < nfat; ++i) {
+        if (slices[i].cputype != CPU_TYPE_ARM64) continue;
+        NSString *sliceIdent = [NSString stringWithFormat:@"%@.slice%u", identifier, i];
+        NSError *sliceError = nil;
+        if (!TCSignThinData(slices[i].slice, sliceIdent, &sliceError)) {
+            free(slices);
+            if (error) *error = sliceError;
+            return NO;
+        }
+        modified = YES;
+    }
+    if (!modified) {
+            free(slices);
+        if (error) *error = TCTrustError(15, @"fat binary has no arm64 slice");
+        return NO;
+    }
+    // Rebuild fat container.
+    uint64_t cursor = tableEnd;
+    NSMutableArray<NSNumber *> *offsets = [NSMutableArray array];
+    for (uint32_t i = 0; i < nfat; ++i) {
+        uint64_t align = 1ULL << MIN(slices[i].align, 20u);
+        if (align == 0) align = 0x4000;
+        cursor = TCPageAlign(cursor, align);
+        [offsets addObject:@(cursor)];
+        if (is64) {
+            slices[i].offset64 = cursor;
+            slices[i].size64 = slices[i].slice.length;
+        } else {
+            slices[i].offset32 = (uint32_t)cursor;
+            slices[i].size32 = (uint32_t)slices[i].slice.length;
+        }
+        cursor += slices[i].slice.length;
+    }
+    NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)cursor];
+    uint8_t *o = out.mutableBytes;
+    memset(o, 0, (size_t)cursor);
+    o[0] = 0xca; o[1] = 0xfe; o[2] = 0xba; o[3] = is64 ? 0xbf : 0xbe;
+    TCWriteBE32(o + 4, nfat);
+    for (uint32_t i = 0; i < nfat; ++i) {
+        uint8_t *e = o + 8 + (size_t)i * entrySize;
+        TCWriteBE32(e, slices[i].cputype);
+        TCWriteBE32(e + 4, slices[i].cpusubtype);
+        if (is64) {
+            TCWriteBE64(e + 8, slices[i].offset64);
+            TCWriteBE64(e + 16, slices[i].size64);
+            TCWriteBE32(e + 24, slices[i].align);
+            TCWriteBE32(e + 28, 0);
+        } else {
+            TCWriteBE32(e + 8, slices[i].offset32);
+            TCWriteBE32(e + 12, slices[i].size32);
+            TCWriteBE32(e + 16, slices[i].align);
+        }
+        [slices[i].slice getBytes:o + (is64 ? slices[i].offset64 : slices[i].offset32)
+                           length:slices[i].slice.length];
+    }
+    [mach setData:out];
+    free(slices);
+    return YES;
+}
+
+BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
+    struct stat st = {0};
+    if (stat(path.fileSystemRepresentation, &st) != 0) {
+        if (error) *error = TCTrustError(20,
+            [NSString stringWithFormat:@"cannot stat %@", path]);
+        return NO;
+    }
+    NSMutableData *mach = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
+    if (!mach) return NO;
+    NSString *identifier = path.lastPathComponent ?: @"tweakcore.dylib";
+    BOOL ok = TCIsFatData(mach) ? TCSignFatData(mach, identifier, error)
+                                : TCSignThinData(mach, identifier, error);
+    if (!ok) return NO;
+    if (![mach writeToFile:path options:NSDataWritingAtomic error:error]) return NO;
+    chmod(path.fileSystemRepresentation, st.st_mode & 07777);
+    return YES;
+}
+
+static BOOL TCVerifyThinData(NSData *mach, NSError **error) {
+    if (mach.length < sizeof(struct mach_header_64)) {
+        if (error) *error = TCTrustError(30, @"too small for Mach-O");
+        return NO;
+    }
+    const struct mach_header_64 *mh = mach.bytes;
+    if (mh->magic != MH_MAGIC_64) {
+        if (error) *error = TCTrustError(31, @"not a thin 64-bit Mach-O slice");
+        return NO;
+    }
+    const struct linkedit_data_command *sig = NULL;
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh->ncmds; ++i) {
+        if (off + sizeof(struct load_command) > mach.length) break;
+        const struct load_command *lc = (const struct load_command *)((const uint8_t *)mach.bytes + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > mach.length) break;
+        if (lc->cmd == LC_CODE_SIGNATURE) {
+            sig = (const struct linkedit_data_command *)lc;
+            break;
+        }
+        off += lc->cmdsize;
+    }
+    if (!sig || !sig->datasize) {
+        if (error) *error = TCTrustError(32, @"no LC_CODE_SIGNATURE");
+        return NO;
+    }
+    if ((uint64_t)sig->dataoff + sig->datasize > mach.length) {
+        if (error) *error = TCTrustError(33, @"signature out of bounds");
+        return NO;
+    }
+    const uint8_t *sb = (const uint8_t *)mach.bytes + sig->dataoff;
+    if (TCReadBE32(sb) != 0xfade0cc0) {
+        if (error) *error = TCTrustError(34, @"bad superblob magic");
+        return NO;
+    }
+    uint32_t sbLength = TCReadBE32(sb + 4);
+    uint32_t count = TCReadBE32(sb + 8);
+    if (sbLength > sig->datasize || count == 0 || count > 16) {
+        if (error) *error = TCTrustError(35, @"invalid superblob");
+        return NO;
+    }
+    const uint8_t *cd = NULL;
+    uint32_t cdAvail = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *idx = sb + 12 + i * 8;
+        if (idx + 8 > sb + sig->datasize) break;
+        uint32_t type = TCReadBE32(idx);
+        uint32_t offset = TCReadBE32(idx + 4);
+        if (type == 0 && offset < sbLength) {
+            cd = sb + offset;
+            cdAvail = sbLength - offset;
+            break;
+        }
+    }
+    if (!cd || cdAvail < 0x58 || TCReadBE32(cd) != 0xfade0c02) {
+        if (error) *error = TCTrustError(36, @"missing CodeDirectory");
+        return NO;
+    }
+    uint32_t cdLength = TCReadBE32(cd + 4);
+    uint32_t version = TCReadBE32(cd + 8);
+    uint32_t flags = TCReadBE32(cd + 12);
+    uint32_t hashOffset = TCReadBE32(cd + 16);
+    uint32_t identOffset = TCReadBE32(cd + 20);
+    uint32_t nSpecial = TCReadBE32(cd + 24);
+    uint32_t nCode = TCReadBE32(cd + 28);
+    uint32_t codeLimit = TCReadBE32(cd + 32);
+    uint8_t hashSize = cd[36], hashType = cd[37], pageSizeLog = cd[39];
+    if (cdLength > cdAvail || version < 0x20000 || hashSize != 32 || hashType != 2 ||
+        pageSizeLog < 12 || pageSizeLog > 16 || identOffset >= cdLength ||
+        codeLimit > sig->dataoff) {
+        if (error) *error = TCTrustError(37, @"invalid CodeDirectory fields");
+        return NO;
+    }
+    uint64_t hashEnd = (uint64_t)hashOffset + (uint64_t)nCode * hashSize;
+    if (hashEnd > cdLength) {
+        if (error) *error = TCTrustError(38, @"hash slots out of bounds");
+        return NO;
+    }
+    uint32_t pageSize = 1u << pageSizeLog;
+    for (uint32_t i = 0; i < nCode; ++i) {
+        uint64_t pageOff = (uint64_t)i * pageSize;
+        size_t pageLen = (size_t)MIN((uint64_t)pageSize, codeLimit - pageOff);
+        uint8_t digest[32];
+        TCSHA256((const uint8_t *)mach.bytes + pageOff, pageLen, digest);
+        if (memcmp(digest, cd + hashOffset + i * hashSize, 32) != 0) {
+            if (error) *error = TCTrustError(39,
+                [NSString stringWithFormat:@"page %u hash mismatch", i]);
+            return NO;
+        }
+    }
+    (void)nSpecial; (void)flags; (void)codeLimit;
+    return YES;
+}
+
+BOOL TCTrustVerifyDylib(NSString *path, NSError **error) {
+    NSData *mach = [NSData dataWithContentsOfFile:path options:0 error:error];
+    if (!mach) return NO;
+    if (!TCIsFatData(mach)) return TCVerifyThinData(mach, error);
+    const uint8_t *b = mach.bytes;
+    BOOL is64 = b[3] == 0xbf;
+    uint32_t nfat = TCReadBE32(b + 4);
+    for (uint32_t i = 0; i < nfat; ++i) {
+        const uint8_t *e = b + 8 + (size_t)i * (is64 ? 32 : 20);
+        uint32_t cputype = TCReadBE32(e);
+        if (cputype != CPU_TYPE_ARM64) continue;
+        uint64_t off = is64 ? TCReadBE64(e + 8) : TCReadBE32(e + 8);
+        uint64_t sz = is64 ? TCReadBE64(e + 16) : TCReadBE32(e + 12);
+        if (off + sz > mach.length) {
+            if (error) *error = TCTrustError(40, @"fat slice out of bounds");
+            return NO;
+        }
+        NSData *slice = [mach subdataWithRange:NSMakeRange((NSUInteger)off, (NSUInteger)sz)];
+        return TCVerifyThinData(slice, error);
+    }
+    if (error) *error = TCTrustError(41, @"fat binary has no arm64 slice");
+    return NO;
+}
+
 NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path) {
-    NSData *mach = [NSData dataWithContentsOfFile:path];
+    NSData *mach = [NSData dataWithContentsOfFile:path options:0 error:nil];
+    if (!mach.length) return nil;
+    if (TCIsFatData(mach)) {
+        const uint8_t *b = mach.bytes;
+        BOOL is64 = b[3] == 0xbf;
+        uint32_t nfat = TCReadBE32(b + 4);
+        for (uint32_t i = 0; i < nfat; ++i) {
+            const uint8_t *e = b + 8 + (size_t)i * (is64 ? 32 : 20);
+            uint32_t cputype = TCReadBE32(e);
+            if (cputype != CPU_TYPE_ARM64) continue;
+            uint64_t off = is64 ? TCReadBE64(e + 8) : TCReadBE32(e + 8);
+            uint64_t sz = is64 ? TCReadBE64(e + 16) : TCReadBE32(e + 12);
+            (void)off; (void)sz;
+        }
+        return @{@"path": path ?: @"", @"fat": @YES, @"arm64": @YES,
+                 @"size": @(mach.length)};
+    }
     if (mach.length < sizeof(struct mach_header_64)) return nil;
     const struct mach_header_64 *mh = mach.bytes;
     if (mh->magic != MH_MAGIC_64) return nil;
     BOOL hasSig = NO;
     uint32_t dataoff = 0, datasize = 0;
+    uint32_t cdFlags = 0, nCodeSlots = 0;
     size_t off = sizeof(struct mach_header_64);
     for (uint32_t i = 0; i < mh->ncmds; ++i) {
         if (off + sizeof(struct load_command) > mach.length) break;
@@ -300,17 +561,31 @@ NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path) {
         if (lc->cmd == LC_CODE_SIGNATURE) {
             const struct linkedit_data_command *sig = (const struct linkedit_data_command *)lc;
             hasSig = YES; dataoff = sig->dataoff; datasize = sig->datasize;
+            if (dataoff + datasize <= mach.length && datasize >= 20) {
+                const uint8_t *sb = (const uint8_t *)mach.bytes + dataoff;
+                if (TCReadBE32(sb) == 0xfade0cc0 && TCReadBE32(sb + 8) > 0) {
+                    uint32_t cdOff = TCReadBE32(sb + 16);
+                    if (cdOff + 36 <= datasize && TCReadBE32(sb + cdOff) == 0xfade0c02) {
+                        cdFlags = TCReadBE32(sb + cdOff + 12);
+                        nCodeSlots = TCReadBE32(sb + cdOff + 28);
+                    }
+                }
+            }
             break;
         }
         off += lc->cmdsize;
     }
     return @{
         @"path": path ?: @"",
+        @"fat": @NO,
         @"arm64": @(mh->cputype == CPU_TYPE_ARM64),
+        @"arm64e": @((mh->cpusubtype & 0x00ffffff) == 2),
         @"filetype": @(mh->filetype),
         @"signed": @(hasSig && datasize > 0),
         @"signatureOffset": @(dataoff),
         @"signatureSize": @(datasize),
+        @"adhoc": @((cdFlags & 0x2) != 0),
+        @"codeSlots": @(nCodeSlots),
         @"size": @(mach.length),
     };
 }

@@ -28,8 +28,12 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
     @Published var isLoadingRepos = false
     @Published var isInstalling = false
+    @Published var simulationText: String?
+    @Published var toolStatus: String = "Pick a .dylib to convert into a real ad-hoc signed Mach-O."
 
     static let defaultRepos: [RepoSource] = [
+        RepoSource(name: "Hvrizxn", url: "https://raw.githubusercontent.com/nyushagn12/Hvrizxn-Repo/repo/",
+                   subtitle: "Official Hvrizxn tweaks: Anims, NoIconFlyIn, HideLabels, HideNewDots, StatusPill"),
         RepoSource(name: "Havoc", url: "https://havoc.app/",
                    subtitle: "Rootless tweaks and themes"),
         RepoSource(name: "Chariz", url: "https://repo.chariz.com/",
@@ -164,18 +168,20 @@ final class AppModel: ObservableObject {
 
     nonisolated static func fetchPackages(for repo: RepoSource,
                                           completion: @escaping ([TCDebPackage]) -> Void) {
-        guard let base = URL(string: repo.url) else {
+        var baseURLString = repo.url
+        if !baseURLString.hasSuffix("/") { baseURLString += "/" }
+        guard let base = URL(string: baseURLString) else {
             completion([]); return
         }
-        let candidates = [base.appendingPathComponent("Packages.gz"),
-                          base.appendingPathComponent("Packages")]
+        let candidates = ["Packages.gz", "Packages.xz", "Packages.bz2", "Packages"]
         func attempt(_ index: Int) {
             guard index < candidates.count else {
                 completion([]); return
             }
-            var request = URLRequest(url: candidates[index])
-            request.timeoutInterval = 12
-            request.setValue("TweakCore/1.0", forHTTPHeaderField: "User-Agent")
+            var request = URLRequest(url: base.appendingPathComponent(candidates[index]))
+            request.timeoutInterval = 15
+            request.setValue("TweakCore/2.0", forHTTPHeaderField: "User-Agent")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             URLSession.shared.dataTask(with: request) { data, response, _ in
                 guard let data = data, !data.isEmpty,
                       let http = response as? HTTPURLResponse,
@@ -184,15 +190,16 @@ final class AppModel: ObservableObject {
                     return
                 }
                 var plain: Data? = data
-                if data.count >= 2, data[0] == 0x1f, data[1] == 0x8b {
-                    var error: NSError?
-                    plain = TCGunzipData(data, &error)
+                if candidates[index] != "Packages" {
+                    var decompressError: NSError?
+                    plain = TCDecompressArchivePayload(data, &decompressError)
                 }
-                guard let plain = plain else {
+                guard let plain = plain, !plain.isEmpty else {
                     attempt(index + 1)
                     return
                 }
                 let parsed = TCParsePackagesIndex(plain, repo.url, repo.name)
+                if parsed.isEmpty { attempt(index + 1); return }
                 completion(parsed)
             }.resume()
         }
@@ -206,25 +213,74 @@ final class AppModel: ObservableObject {
         let dest = URL(fileURLWithPath: inbox)
             .appendingPathComponent(source.lastPathComponent)
         try? fm.removeItem(at: dest)
+        let scoped = source.startAccessingSecurityScopedResource()
+        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         do {
             try fm.copyItem(at: source, to: dest)
             return dest
         } catch {
-            lastError = error.localizedDescription
+            lastError = "Could not read \(source.lastPathComponent): \(error.localizedDescription)"
             return nil
         }
     }
 
     func openDeb(_ url: URL) {
         guard let local = copyToInbox(url) else { return }
-        var error: NSError?
         guard let pkg = TCDeb.shared().tcInspect(local.path) else {
-            lastError = error?.localizedDescription ?? "Could not read .deb"
+            let message = TCDeb.shared().lastSimpleError.isEmpty
+                ? "Could not read .deb" : TCDeb.shared().lastSimpleError
+            let diagnosis = TCDeb.shared().diagnoseArchive(atPath: local.path) ?? ""
+            lastError = message + (diagnosis.isEmpty ? "" : "\n" + diagnosis)
+            appendLog("Inspect failed: \(message)")
             return
         }
         pkg.localPath = local.path
         selectedPackage = pkg
         phase = .packages
+    }
+
+    func simulate(_ pkg: TCDebPackage) {
+        guard let path = pkg.localPath,
+              let sim = TCDeb.shared().tcSimulate(path) else {
+            simulationText = "Simulation failed: \(TCDeb.shared().lastSimpleError)"
+            return
+        }
+        var lines: [String] = []
+        lines.append("Payload: \(sim.payloadCompression) · \(sim.files.count) file(s) · \(sim.totalExpandedBytes) bytes")
+        lines.append("Injectables: \(sim.dylibs.count) · all signed: \(sim.allDylibsSigned ? "yes" : "no")")
+        for d in sim.dylibs { lines.append("  dylib: \(d)") }
+        for p in sim.preferenceBundles { lines.append("  preference bundle: \(p)") }
+        for r in sim.remoteCallScripts { lines.append("  RemoteCall script: \(r)") }
+        for w in sim.warnings { lines.append("  warning: \(w)") }
+        for e in sim.signErrors { lines.append("  sign error: \(e)") }
+        simulationText = lines.joined(separator: "\n")
+    }
+
+    func convertDylib(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let inbox = TCVirtualFS.shared().inboxPath
+        try? FileManager.default.createDirectory(atPath: inbox, withIntermediateDirectories: true)
+        let destURL = URL(fileURLWithPath: inbox).appendingPathComponent(url.lastPathComponent)
+        try? FileManager.default.removeItem(at: destURL)
+        do {
+            try FileManager.default.copyItem(at: url, to: destURL)
+        } catch {
+            toolStatus = "Copy failed: \(error.localizedDescription)"
+            return
+        }
+        var convertError: NSError?
+        if !TCTrustConvertDylib(destURL.path, &convertError) {
+            toolStatus = "Conversion failed: \(convertError?.localizedDescription ?? "unknown")"
+            return
+        }
+        var verifyError: NSError?
+        let verified = TCTrustVerifyDylib(destURL.path, &verifyError)
+        let info = TCTrustInspectDylib(destURL.path) ?? [:]
+        toolStatus = verified
+            ? "Converted & verified ad-hoc SHA-256 signature. size=\(info["size"] ?? 0) sig=\(info["signatureSize"] ?? 0). Output: \(destURL.path)"
+            : "Converted but verification failed: \(verifyError?.localizedDescription ?? "unknown")"
+        appendLog(toolStatus)
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -242,61 +298,106 @@ final class AppModel: ObservableObject {
         guard !isInstalling else { return }
         isInstalling = true
         lastError = nil
+        simulationText = nil
         DispatchQueue.global(qos: .userInitiated).async {
             var localPath = pkg.localPath
+            var downloadErrorText: String?
             if localPath == nil {
-                guard let base = URL(string: pkg.repoURL),
-                      let remote = URL(string: pkg.filename, relativeTo: base)?.absoluteURL else {
+                var base = pkg.repoURL
+                if !base.isEmpty && !base.hasSuffix("/") { base += "/" }
+                let remote: URL?
+                if pkg.filename.hasPrefix("http://") || pkg.filename.hasPrefix("https://") {
+                    remote = URL(string: pkg.filename)
+                } else if let baseURL = URL(string: base) {
+                    remote = URL(string: pkg.filename, relativeTo: baseURL)?.absoluteURL
+                } else {
+                    remote = nil
+                }
+                guard let remoteURL = remote else {
                     DispatchQueue.main.async {
                         self.isInstalling = false
-                        self.lastError = "Package has no download URL"
+                        self.lastError = "Package has no valid download URL"
                     }
                     return
                 }
                 let semaphore = DispatchSemaphore(value: 0)
                 var downloaded: URL?
-                URLSession.shared.downloadTask(with: remote) { url, _, _ in
-                    if let url = url {
-                        let debs = URL(fileURLWithPath: TCVirtualFS.shared().rootPath)
-                            .appendingPathComponent("Debs")
-                        try? FileManager.default.createDirectory(at: debs,
-                            withIntermediateDirectories: true)
-                        let dest = debs.appendingPathComponent(
-                            (pkg.packageID + "_" + pkg.version + ".deb")
-                                .replacingOccurrences(of: "/", with: "_"))
-                        try? FileManager.default.removeItem(at: dest)
-                        if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                            downloaded = dest
-                        }
+                var request = URLRequest(url: remoteURL)
+                request.timeoutInterval = 45
+                request.setValue("TweakCore/2.0", forHTTPHeaderField: "User-Agent")
+                URLSession.shared.downloadTask(with: request) { url, response, error in
+                    defer { semaphore.signal() }
+                    if let http = response as? HTTPURLResponse,
+                       !(200..<300).contains(http.statusCode) {
+                        downloadErrorText = "HTTP \(http.statusCode) for \(remoteURL.absoluteString)"
+                        return
                     }
-                    semaphore.signal()
+                    if let error = error {
+                        downloadErrorText = error.localizedDescription
+                        return
+                    }
+                    guard let url = url else {
+                        downloadErrorText = "Download produced no file"
+                        return
+                    }
+                    let debs = URL(fileURLWithPath: TCVirtualFS.shared().rootPath)
+                        .appendingPathComponent("Debs")
+                    try? FileManager.default.createDirectory(at: debs,
+                        withIntermediateDirectories: true)
+                    let dest = debs.appendingPathComponent(
+                        (pkg.packageID + "_" + pkg.version + ".deb")
+                            .replacingOccurrences(of: "/", with: "_"))
+                    try? FileManager.default.removeItem(at: dest)
+                    if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+                        let head = (try? Data(contentsOf: dest, options: .mappedIfSafe))?.prefix(8) ?? Data()
+                        if head != Data("!<arch>\n".utf8) {
+                            downloadErrorText = "Downloaded file is not a .deb (HTTP response likely HTML or error page)."
+                            return
+                        }
+                        downloaded = dest
+                    } else {
+                        downloadErrorText = "Could not store downloaded .deb"
+                    }
                 }.resume()
                 _ = semaphore.wait(timeout: .now() + 60)
                 localPath = downloaded?.path
             }
-            guard let path = localPath else {
+            if localPath == nil {
+                var message = downloadErrorText ?? "Download failed"
+                if let path = pkg.localPath {
+                    message += "\n" + (TCDeb.shared().diagnoseArchive(atPath: path) ?? "")
+                }
                 DispatchQueue.main.async {
                     self.isInstalling = false
-                    self.lastError = "Download failed"
+                    self.lastError = message
                 }
                 return
             }
-            var installError: NSError?
+            let installPath = localPath!
+            // Validate and simulate before touching the live fakeroot.
+            if let sim = TCDeb.shared().tcSimulate(installPath) {
+                if sim.dylibs.isEmpty && sim.remoteCallScripts.isEmpty && sim.preferenceBundles.isEmpty {
+                    // Still allow data packages; only warn.
+                }
+            }
             let watcher = TCWatcher.shared()
             var response: String? = nil
-            var watcherError: NSError?
             if watcher.tcEnsureRunning() {
-                response = watcher.tcSend("INSTALL \(path)")
+                response = watcher.tcSend("INSTALL \(installPath)")
             }
             var ok = response?.hasPrefix("OK") == true
             if !ok {
-                ok = TCDeb.shared().tcInstall(path)
+                ok = TCDeb.shared().tcInstall(installPath)
             }
             if !ok {
+                var message = response ?? "Install failed"
+                message = message.replacingOccurrences(of: "ERR ", with: "")
+                let desc = TCDeb.shared().lastSimpleError
+                if !desc.isEmpty { message = desc }
+                let diagnosis = TCDeb.shared().diagnoseArchive(atPath: installPath) ?? ""
                 DispatchQueue.main.async {
                     self.isInstalling = false
-                    self.lastError = installError?.localizedDescription
-                        ?? response ?? "Install failed"
+                    self.lastError = message + (diagnosis.isEmpty ? "" : "\n" + diagnosis)
                 }
                 return
             }
@@ -310,12 +411,11 @@ final class AppModel: ObservableObject {
     }
 
     func uninstall(_ pkg: TCDebPackage) {
-        var error: NSError?
         if TCDeb.shared().tcUninstall(pkg.packageID) {
             refreshInstalled()
             appendLog("Uninstalled \(pkg.name)")
         } else {
-            lastError = error?.localizedDescription
+            lastError = TCDeb.shared().lastSimpleError
         }
     }
 

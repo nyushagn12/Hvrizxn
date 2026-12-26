@@ -4,23 +4,26 @@
 #import "TCVirtualFS.h"
 #import "TCInjector.h"
 #import "TCDeb.h"
+#import "TCTrustConverter.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
 #import <sys/time.h>
+#import <sys/stat.h>
+#import <sys/types.h>
 #import <mach-o/dyld.h>
 #import <signal.h>
 #import <unistd.h>
 #import <spawn.h>
 #import <stdlib.h>
 #import <string.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <limits.h>
 #import <dispatch/dispatch.h>
 #import <stdatomic.h>
 #import <pthread.h>
 #import <time.h>
-#import <sys/types.h>
 
 extern char **environ;
 
@@ -29,11 +32,18 @@ static const char *kTCWatcherEnd = ".\n__TC_END__\n";
 static pthread_once_t gTCWatcherLogOnce = PTHREAD_ONCE_INIT;
 static pthread_mutex_t gTCWatcherLogLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *gTCWatcherLogPath;
+static NSString *gTCWatcherStatePath;
+static dispatch_queue_t gTCCommandQueue;
 static _Atomic BOOL gTCWatcherStarted = NO;
+static _Atomic BOOL gTCShuttingDown = NO;
+static _Atomic int gTCClientCount = 0;
+static time_t gTCWatcherStartTime = 0;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
         stringByAppendingPathComponent:@"Logs/watcher.log"];
+    gTCWatcherStatePath = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Runtime/watcher.state"];
     [NSFileManager.defaultManager createDirectoryAtPath:
         [gTCWatcherLogPath stringByDeletingLastPathComponent]
         withIntermediateDirectories:YES attributes:nil error:nil];
@@ -55,6 +65,14 @@ void TCTweakCoreWatcherLog(NSString *line) {
     pthread_mutex_unlock(&gTCWatcherLogLock);
 }
 
+static void TCWatcherWriteState(NSString *state) {
+    pthread_once(&gTCWatcherLogOnce, TCLogInit);
+    NSString *text = [NSString stringWithFormat:@"pid=%d\nstarted=%ld\nstate=%@\n",
+        getpid(), (long)gTCWatcherStartTime, state ?: @""];
+    [text writeToFile:gTCWatcherStatePath atomically:YES
+             encoding:NSUTF8StringEncoding error:nil];
+}
+
 BOOL TCTweakCoreIsWatcherInvocation(void) {
     return [NSProcessInfo.processInfo.arguments containsObject:@"--tc-watcher"];
 }
@@ -74,7 +92,7 @@ static BOOL TCWatcherListen(int *listenerOut, NSError **error) {
     addr.sin_port = htons(kTCWatcherPort);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(listener, 4) != 0) {
+        listen(listener, 8) != 0) {
         close(listener);
         if (error) *error = [NSError errorWithDomain:@"TweakCore.Watcher"
             code:2 userInfo:@{NSLocalizedDescriptionKey:
@@ -86,9 +104,11 @@ static BOOL TCWatcherListen(int *listenerOut, NSError **error) {
 }
 
 static int TCWatcherConnect(NSError **error) {
-    for (int attempt = 0; attempt < 80; ++attempt) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) break;
+        int nosig = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
         struct sockaddr_in addr = {0};
         addr.sin_len = sizeof(addr);
         addr.sin_family = AF_INET;
@@ -97,7 +117,7 @@ static int TCWatcherConnect(NSError **error) {
         if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
             return fd;
         close(fd);
-        usleep(50000);
+        usleep(40000);
     }
     if (error) *error = [NSError errorWithDomain:@"TweakCore.Watcher"
         code:3 userInfo:@{NSLocalizedDescriptionKey: @"TweakCore watcher is not reachable"}];
@@ -107,17 +127,7 @@ static int TCWatcherConnect(NSError **error) {
 static BOOL TCWatcherSendAll(int fd, const void *data, size_t len) {
     const uint8_t *p = data;
     while (len) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-        if (n <= 0) return NO;
-        p += n; len -= (size_t)n;
-    }
-    return YES;
-}
-
-static BOOL TCWatcherRecvAll(int fd, void *data, size_t len) {
-    uint8_t *p = data;
-    while (len) {
-        ssize_t n = recv(fd, p, len, 0);
+        ssize_t n = send(fd, p, len, 0);
         if (n <= 0) return NO;
         p += n; len -= (size_t)n;
     }
@@ -129,7 +139,7 @@ static NSString *TCWatcherReadResponse(int fd, NSError **error) {
     const char *end = kTCWatcherEnd;
     size_t endLen = strlen(end);
     uint8_t buf[4096];
-    while (data.length < 4 * 1024 * 1024) {
+    while (data.length < 8 * 1024 * 1024) {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
         [data appendBytes:buf length:(NSUInteger)n];
@@ -146,31 +156,58 @@ static NSString *TCWatcherReadResponse(int fd, NSError **error) {
     return nil;
 }
 
+static NSString *TCWatcherStatusLine(void) {
+    TCKernel *k = TCKernel.shared;
+    NSArray *tweaks = [TCDeb.shared registeredTweaks];
+    NSArray *installed = [TCDeb.shared installedPackages];
+    NSString *state = [NSString stringWithContentsOfFile:gTCWatcherStatePath
+        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    (void)state;
+    return [NSString stringWithFormat:
+        @"OK ready=%d profile=%@ slide=0x%llx base=0x%llx tweaks=%lu installed=%lu "
+        @"watcherPid=%d uptime=%ld",
+        k.ready, k.profileIdentifier ?: @"none", k.kernelSlide, k.kernelBase,
+        (unsigned long)tweaks.count, (unsigned long)installed.count,
+        getpid(), (long)(time(NULL) - gTCWatcherStartTime)];
+}
+
 static NSString *TCWatcherDispatchCommand(NSString *command) {
     NSString *trimmed = [command stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return @"ERR empty command";
     if ([trimmed isEqualToString:@"PING"]) return @"PONG";
-    if ([trimmed isEqualToString:@"STATUS"]) {
-        TCKernel *k = TCKernel.shared;
-        return [NSString stringWithFormat:@"OK ready=%d slide=0x%llx base=0x%llx profile=%@",
-            k.ready, k.kernelSlide, k.kernelBase, k.profileIdentifier ?: @"none"];
-    }
+    if ([trimmed isEqualToString:@"STATUS"]) return TCWatcherStatusLine();
     if ([trimmed isEqualToString:@"LOGS"]) {
         NSData *data = [NSData dataWithContentsOfFile:gTCWatcherLogPath];
+        if (data.length > 512 * 1024)
+            data = [data subdataWithRange:NSMakeRange(data.length - 512 * 1024, 512 * 1024)];
         return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
                     : @"";
     }
+    if ([trimmed isEqualToString:@"CLEARLOG"]) {
+        [@" " writeToFile:gTCWatcherLogPath atomically:YES
+                 encoding:NSUTF8StringEncoding error:nil];
+        return @"OK log cleared";
+    }
     if ([trimmed isEqualToString:@"EXPLOIT"]) {
         TCKernel *k = TCKernel.shared;
+        if (k.ready) {
+            NSError *hookError = nil;
+            if (![TCInjector.shared ensureSpringBoardHook:&hookError])
+                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                    @"SpringBoard hook refresh: %@", hookError.localizedDescription]);
+            return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
+                k.kernelSlide, k.kernelBase];
+        }
         k.logger = ^(NSString *line) { TCTweakCoreWatcherLog(line); };
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
         NSError *hookError = nil;
-        if (![TCInjector.shared ensureSpringBoardHook:&hookError]) {
+        if (![TCInjector.shared ensureSpringBoardHook:&hookError])
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
-        }
+        TCWatcherWriteState(@"ready");
         return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
             k.kernelSlide, k.kernelBase];
     }
@@ -186,7 +223,56 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
         if (sb) [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
             logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
+        TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
+        if (prefs) [TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
+            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
         return @"OK installed";
+    }
+    if ([trimmed hasPrefix:@"SIMULATE "]) {
+        NSString *path = [[trimmed substringFromIndex:9]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSError *error = nil;
+        TCDebSimulation *sim = [TCDeb.shared simulateDebAtPath:path
+            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:&error];
+        if (!sim) return [NSString stringWithFormat:@"ERR %@",
+            error.localizedDescription ?: @"simulation failed"];
+        NSMutableString *out = [NSMutableString stringWithFormat:
+            @"OK compression=%@ files=%lu dylibs=%lu signed=%d bytes=%lu\n",
+            sim.payloadCompression, (unsigned long)sim.files.count,
+            (unsigned long)sim.dylibs.count, sim.allDylibsSigned,
+            (unsigned long)sim.totalExpandedBytes];
+        for (NSString *d in sim.dylibs) [out appendFormat:@"dylib: %@\n", d];
+        for (NSString *w in sim.warnings) [out appendFormat:@"warning: %@\n", w];
+        for (NSString *e in sim.signErrors) [out appendFormat:@"sign_error: %@\n", e];
+        for (NSString *r in sim.remoteCallScripts) [out appendFormat:@"remote: %@\n", r];
+        return out;
+    }
+    if ([trimmed hasPrefix:@"DIAGNOSE "]) {
+        NSString *path = [[trimmed substringFromIndex:9]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        return [NSString stringWithFormat:@"OK\n%@",
+            [TCDeb.shared diagnoseArchiveAtPath:path] ?: @"diagnose failed"];
+    }
+    if ([trimmed hasPrefix:@"SIGN "]) {
+        NSString *path = [[trimmed substringFromIndex:5]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSError *error = nil;
+        if (!TCTrustConvertDylib(path, &error))
+            return [NSString stringWithFormat:@"ERR %@",
+                error.localizedDescription ?: @"sign failed"];
+        NSDictionary *info = TCTrustInspectDylib(path);
+        return [NSString stringWithFormat:@"OK signed=%d sigSize=%d size=%d",
+            [info[@"signed"] boolValue], [info[@"signatureSize"] intValue],
+            [info[@"size"] intValue]];
+    }
+    if ([trimmed hasPrefix:@"VERIFY "]) {
+        NSString *path = [[trimmed substringFromIndex:7]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSDictionary *info = TCTrustInspectDylib(path);
+        if (!info) return @"ERR not a 64-bit Mach-O file";
+        return [NSString stringWithFormat:@"OK signed=%d arm64=%d offset=%d size=%d",
+            [info[@"signed"] boolValue], [info[@"arm64"] boolValue],
+            [info[@"signatureOffset"] intValue], [info[@"signatureSize"] intValue]];
     }
     if ([trimmed hasPrefix:@"INSPECT "]) {
         NSString *path = [[trimmed substringFromIndex:8]
@@ -195,20 +281,81 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         TCDebPackage *pkg = [TCDeb.shared inspectDebAtPath:path error:&error];
         if (!pkg) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"inspect failed"];
-        return [NSString stringWithFormat:@"OK id=%@\nname=%@\nversion=%@\narch=%@\ndesc=%@\nnative=%d",
+        return [NSString stringWithFormat:
+            @"OK id=%@\nname=%@\nversion=%@\narch=%@\ndesc=%@\nnative=%d\nicon=%@\n",
             pkg.packageID, pkg.name, pkg.version, pkg.architecture,
-            pkg.packageDescription, pkg.nativeTweakCore];
+            pkg.packageDescription, pkg.nativeTweakCore, pkg.iconURL ?: @""];
+    }
+    if ([trimmed hasPrefix:@"UNINSTALL "]) {
+        NSString *pid = [[trimmed substringFromIndex:10]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSError *error = nil;
+        if (![TCDeb.shared uninstallPackageWithID:pid error:&error])
+            return [NSString stringWithFormat:@"ERR %@",
+                error.localizedDescription ?: @"uninstall failed"];
+        return @"OK uninstalled";
+    }
+    if ([trimmed hasPrefix:@"ENABLE "]) {
+        NSArray *parts = [[trimmed substringFromIndex:7]
+            componentsSeparatedByString:@" "];
+        if (parts.count < 2) return @"ERR usage: ENABLE path 0|1";
+        NSString *path = [parts[0] stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet];
+        BOOL enabled = [parts[1] boolValue];
+        if (![TCDeb.shared setTweak:path enabled:enabled]) return @"ERR enable failed";
+        return @"OK tweak updated";
+    }
+    if ([trimmed isEqualToString:@"TWEAKS"]) {
+        NSMutableString *out = [NSMutableString stringWithString:@"OK\n"];
+        for (NSDictionary *e in [TCDeb.shared registeredTweaks]) {
+            [out appendFormat:@"%@ %@ %@\n", [e[@"enabled"] boolValue] ? @"enabled" : @"disabled",
+                e[@"package"] ?: @"?", e[@"path"] ?: @"?"];
+        }
+        return out;
+    }
+    if ([trimmed isEqualToString:@"PROCESSES"]) {
+        NSMutableString *out = [NSMutableString stringWithString:@"OK\n"];
+        for (TCProcessInfo *p in [TCProcess.shared mobileProcesses])
+            [out appendFormat:@"%d uid=%u %@\n", p.pid, p.uid, p.name];
+        return out;
     }
     if ([trimmed hasPrefix:@"INJECT "]) {
-        pid_t pid = (pid_t)atoi([[trimmed substringFromIndex:7]
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].UTF8String);
+        NSString *arg = [[trimmed substringFromIndex:7]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSArray *parts = [arg componentsSeparatedByString:@" "];
+        pid_t pid = (pid_t)atoi(parts[0].UTF8String);
+        if (pid <= 1) return @"ERR invalid pid";
         NSError *error = nil;
-        if (![TCInjector.shared injectRegisteredTweaksIntoPID:pid
-            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
-            error:&error])
-            return [NSString stringWithFormat:@"ERR %@",
-                error.localizedDescription ?: @"inject failed"];
+        BOOL ok;
+        if (parts.count >= 2) {
+            NSString *dylib = [[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]
+                componentsJoinedByString:@" "];
+            ok = [TCInjector.shared injectDylibAtPath:dylib intoPID:pid
+                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:&error];
+        } else {
+            ok = [TCInjector.shared injectRegisteredTweaksIntoPID:pid
+                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:&error];
+        }
+        if (!ok) return [NSString stringWithFormat:@"ERR %@",
+            error.localizedDescription ?: @"inject failed"];
         return @"OK injected";
+    }
+    if ([trimmed hasPrefix:@"SAFEMODE "]) {
+        NSString *arg = [[trimmed substringFromIndex:9]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSString *path = TCVirtualFS.shared.safeModePath;
+        [[NSFileManager.defaultManager createDirectoryAtPath:
+            [path stringByDeletingLastPathComponent] withIntermediateDirectories:YES
+            attributes:nil error:nil] ;
+        if ([arg isEqualToString:@"on"]) {
+            [@{@"*": @YES} writeToFile:path atomically:YES];
+        } else if ([arg isEqualToString:@"off"] || [arg isEqualToString:@"reset"]) {
+            [@{} writeToFile:path atomically:YES];
+        } else {
+            NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:path] ?: @{};
+            return [NSString stringWithFormat:@"OK safe_mode=%@", state];
+        }
+        return @"OK safe mode updated";
     }
     if ([trimmed isEqualToString:@"RESPRING"]) {
         NSError *error = nil;
@@ -217,31 +364,57 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 error.localizedDescription ?: @"respring failed"];
         return @"OK respring";
     }
-    if ([trimmed isEqualToString:@"SHUTDOWN"]) return @"OK shutdown";
+    if ([trimmed isEqualToString:@"SHUTDOWN"]) {
+        atomic_store(&gTCShuttingDown, YES);
+        TCWatcherWriteState(@"shutdown");
+        return @"OK shutdown";
+    }
     return @"ERR unknown command";
 }
 
 static void TCWatcherHandleClient(int client) {
-    struct timeval tv = {.tv_sec = 30, .tv_usec = 0};
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char line[4096] = {0};
-    size_t used = 0;
-    while (used + 1 < sizeof(line)) {
-        ssize_t n = recv(client, line + used, sizeof(line) - 1 - used, 0);
-        if (n <= 0) break;
-        used += (size_t)n;
-        char *nl = memchr(line, '\n', used);
-        if (nl) { *nl = 0; break; }
+    @autoreleasepool {
+        struct timeval tv = {.tv_sec = 45, .tv_usec = 0};
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int nosig = 1;
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+        char *line = calloc(1, 65536);
+        if (!line) { close(client); return; }
+        size_t used = 0;
+        while (used + 1 < 65536) {
+            ssize_t n = recv(client, line + used, 65535 - used, 0);
+            if (n <= 0) break;
+            used += (size_t)n;
+            char *nl = memchr(line, '\n', used);
+            if (nl) { *nl = 0; break; }
+        }
+        if (!used) { free(line); close(client); return; }
+        NSString *command = [NSString stringWithUTF8String:line] ?: @"";
+        free(line);
+        __block NSString *response = @"ERR watcher queue failure";
+        dispatch_sync(gTCCommandQueue, ^{
+            @autoreleasepool {
+                response = TCWatcherDispatchCommand(command);
+            }
+        });
+        NSData *data = [response dataUsingEncoding:NSUTF8StringEncoding];
+        TCWatcherSendAll(client, data.bytes, data.length);
+        TCWatcherSendAll(client, kTCWatcherEnd, strlen(kTCWatcherEnd));
+        close(client);
+        if ([command hasPrefix:@"SHUTDOWN"]) {
+            usleep(100000);
+            exit(0);
+        }
     }
-    if (!used) { close(client); return; }
-    NSString *command = [NSString stringWithUTF8String:line] ?: @"";
-    NSString *response = TCWatcherDispatchCommand(command);
-    NSData *data = [response dataUsingEncoding:NSUTF8StringEncoding];
-    TCWatcherSendAll(client, data.bytes, data.length);
-    TCWatcherSendAll(client, kTCWatcherEnd, strlen(kTCWatcherEnd));
-    if ([command isEqualToString:@"SHUTDOWN"]) exit(0);
-    close(client);
+}
+
+static void *TCWatcherClientThread(void *arg) {
+    int client = (int)(intptr_t)arg;
+    atomic_fetch_add(&gTCClientCount, 1);
+    TCWatcherHandleClient(client);
+    atomic_fetch_sub(&gTCClientCount, 1);
+    return NULL;
 }
 
 @implementation TCWatcher
@@ -249,11 +422,22 @@ static void TCWatcherHandleClient(int client) {
 + (instancetype)shared {
     static TCWatcher *watcher;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ watcher = [TCWatcher new]; });
+    dispatch_once(&once, ^{
+        watcher = [TCWatcher new];
+        if (!gTCCommandQueue)
+            gTCCommandQueue = dispatch_queue_create("com.hvrizxn.tweakcore.commands",
+                DISPATCH_QUEUE_SERIAL);
+    });
     return watcher;
 }
 
 + (void)runServerForever {
+    pthread_once(&gTCWatcherLogOnce, TCLogInit);
+    gTCWatcherStartTime = time(NULL);
+    if (!gTCCommandQueue)
+        gTCCommandQueue = dispatch_queue_create("com.hvrizxn.tweakcore.commands",
+            DISPATCH_QUEUE_SERIAL);
+    signal(SIGPIPE, SIG_IGN);
     [TCVirtualFS.shared prepareDirectories:nil];
     TCKernel.shared.logger = ^(NSString *line) { TCTweakCoreWatcherLog(line); };
     [NSProcessInfo.processInfo beginActivityWithOptions:
@@ -264,15 +448,40 @@ static void TCWatcherHandleClient(int client) {
     if (!TCWatcherListen(&listener, &error)) {
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"Watcher listen failed: %@", error.localizedDescription]);
+        TCWatcherWriteState(@"listen_failed");
         return;
     }
-    TCTweakCoreWatcherLog(@"Watcher listening on 127.0.0.1:47211");
-    int client = accept(listener, NULL, NULL);
-    if (client >= 0) TCWatcherHandleClient(client);
-    while (YES) {
-        client = accept(listener, NULL, NULL);
-        if (client >= 0) TCWatcherHandleClient(client);
+    TCWatcherWriteState(@"listening");
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"Watcher listening on 127.0.0.1:47211 pid=%d", getpid()]);
+    while (!atomic_load(&gTCShuttingDown)) {
+        @autoreleasepool {
+            int client = accept(listener, NULL, NULL);
+            if (client < 0) {
+                if (errno == EINTR) continue;
+                usleep(50000);
+                continue;
+            }
+            if (atomic_load(&gTCClientCount) >= 16) {
+                const char *busy = "ERR watcher busy";
+                TCWatcherSendAll(client, busy, strlen(busy));
+                TCWatcherSendAll(client, kTCWatcherEnd, strlen(kTCWatcherEnd));
+                close(client);
+                continue;
+            }
+            pthread_t thread;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&thread, &attr, TCWatcherClientThread,
+                               (void *)(intptr_t)client) != 0) {
+                close(client);
+            }
+            pthread_attr_destroy(&attr);
+        }
     }
+    close(listener);
+    TCWatcherWriteState(@"stopped");
 }
 
 - (BOOL)ensureRunning:(NSError **)error {
@@ -288,8 +497,15 @@ static void TCWatcherHandleClient(int client) {
             posix_spawnattr_t attr;
             posix_spawnattr_init(&attr);
             posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-            int rc = posix_spawn(&pid, exe, NULL, &attr,
+            posix_spawn_file_actions_t actions;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO,
+                "/dev/null", O_WRONLY, 0);
+            posix_spawn_file_actions_addopen(&actions, STDERR_FILENO,
+                "/dev/null", O_WRONLY, 0);
+            int rc = posix_spawn(&pid, exe, &actions, &attr,
                                  (char *const *)argv, environ);
+            posix_spawn_file_actions_destroy(&actions);
             posix_spawnattr_destroy(&attr);
             if (rc == 0) TCTweakCoreWatcherLog(
                 [NSString stringWithFormat:@"Spawned detached watcher pid=%d", pid]);
@@ -299,13 +515,15 @@ static void TCWatcherHandleClient(int client) {
                 QOS_CLASS_USER_INITIATED, 0), ^{
                 [TCWatcher runServerForever];
             });
-            for (int i = 0; i < 20; ++i) {
+            for (int i = 0; i < 40; ++i) {
                 if ([self sendCommand:@"PING" error:nil]) break;
                 usleep(50000);
             }
         }
     }
     if ([self sendCommand:@"PING" error:nil]) return YES;
+    // Allow the next ensureRunning call to retry rather than wedging forever.
+    atomic_store_explicit(&gTCWatcherStarted, NO, memory_order_release);
     if (error) *error = [NSError errorWithDomain:@"TweakCore.Watcher"
         code:5 userInfo:@{NSLocalizedDescriptionKey: @"watcher failed to start"}];
     return NO;
@@ -318,6 +536,8 @@ static void TCWatcherHandleClient(int client) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     if (!TCWatcherSendAll(fd, data.bytes, data.length)) {
         close(fd);
+        if (error) *error = [NSError errorWithDomain:@"TweakCore.Watcher"
+            code:6 userInfo:@{NSLocalizedDescriptionKey: @"could not send command"}];
         return nil;
     }
     NSString *response = TCWatcherReadResponse(fd, error);

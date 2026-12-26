@@ -3,42 +3,40 @@ import SwiftUI
 struct DebDetailView: View {
     @EnvironmentObject var model: AppModel
     let package: TCDebPackage
-    @State private var installed = false
+    @State private var showSimulation = false
+
+    private var isInstalled: Bool {
+        model.installed.contains {
+            $0.packageID == package.packageID && $0.version == package.version
+        }
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 14) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(LinearGradient(colors: [
-                                    Color(red: 0.48, green: 0.30, blue: 1.0),
-                                    Color(red: 0.20, green: 0.68, blue: 1.0)
-                                ], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .frame(width: 70, height: 70)
-                            Image(systemName: "shippingbox.fill")
-                                .font(.system(size: 30, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
+                        PackageIcon(pkg: package, size: 74, corner: 18, font: 30)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(package.name)
                                 .font(.title2.weight(.bold))
                             Text("\(package.packageID) · \(package.version)")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
-                            if package.nativeTweakCore {
-                                Text("Native TweakCore")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(Color.blue.opacity(0.22))
-                                    .clipShape(Capsule())
-                            } else {
-                                Text("Rootless deb · translated")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 8).padding(.vertical, 3)
-                                    .background(Color.purple.opacity(0.22))
-                                    .clipShape(Capsule())
+                            HStack(spacing: 6) {
+                                if package.nativeTweakCore {
+                                    Text("Native TweakCore")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(Color.blue.opacity(0.22))
+                                        .clipShape(Capsule())
+                                } else {
+                                    Text("Rootless deb · translated")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(Color.purple.opacity(0.22))
+                                        .clipShape(Capsule())
+                                }
                             }
                         }
                     }
@@ -62,22 +60,43 @@ struct DebDetailView: View {
                         if !package.repoName.isEmpty {
                             MetadataRow(label: "Source", value: package.repoName)
                         }
+                        if !package.maintainer.isEmpty {
+                            MetadataRow(label: "Maintainer", value: package.maintainer)
+                        }
+                        if !package.depends.isEmpty {
+                            MetadataRow(label: "Depends", value: package.depends)
+                        }
+                        if !package.homepage.isEmpty {
+                            MetadataRow(label: "Homepage", value: package.homepage)
+                        }
                         MetadataRow(label: "Storage", value: "/var/mobile/TweakCore/rootfs/var/jb")
                     }
                     .padding(14)
                     .background(Color.white.opacity(0.05))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
 
+                    if let local = package.localPath, !local.isEmpty {
+                        Button {
+                            model.simulate(package)
+                            showSimulation = true
+                        } label: {
+                            Label("Simulate Translation (dry run)", systemImage: "checklist")
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
                     if model.isInstalling {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Installing through TweakCore…")
+                            Text("Translating, signing and installing through TweakCore…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                    } else if installed {
+                    } else if isInstalled {
                         VStack(spacing: 10) {
                             Label("Installed", systemImage: "checkmark.circle.fill")
                                 .font(.headline)
@@ -94,7 +113,6 @@ struct DebDetailView: View {
                     } else {
                         Button {
                             model.install(package)
-                            installed = true
                         } label: {
                             Label("Install Package", systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
@@ -103,12 +121,14 @@ struct DebDetailView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.48, green: 0.30, blue: 1.0))
+                        .disabled(model.isInstalling)
                     }
 
-                    if let error = model.lastError {
+                    if let error = model.lastError, !error.isEmpty {
                         Text(error)
-                            .font(.caption)
+                            .font(.caption.monospaced())
                             .foregroundStyle(.red)
+                            .textSelection(.enabled)
                     }
                 }
                 .padding(18)
@@ -120,10 +140,22 @@ struct DebDetailView: View {
                     Button("Done") { model.selectedPackage = nil }
                 }
             }
-            .onAppear {
-                installed = model.installed.contains {
-                    $0.packageID == package.packageID &&
-                    $0.version == package.version
+            .sheet(isPresented: $showSimulation) {
+                NavigationStack {
+                    ScrollView {
+                        Text(model.simulationText ?? "No simulation result")
+                            .font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .textSelection(.enabled)
+                    }
+                    .navigationTitle("Translation Plan")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { showSimulation = false }
+                        }
+                    }
                 }
             }
         }
@@ -134,7 +166,7 @@ struct MetadataRow: View {
     let label: String
     let value: String
     var body: some View {
-        HStack {
+        HStack(alignment: .top) {
             Text(label).font(.caption).foregroundStyle(.secondary)
             Spacer()
             Text(value).font(.caption.monospaced()).multilineTextAlignment(.trailing)

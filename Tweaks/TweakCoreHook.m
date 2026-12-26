@@ -72,6 +72,12 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     [list addObject:[root stringByAppendingPathComponent:@"Shims/TweakCorePathShim.dylib"]];
     [list addObject:[root stringByAppendingPathComponent:@"Shims/TweakCoreCompat.dylib"]];
+    if ([processName isEqualToString:@"Preferences"]) {
+        NSString *prefsLoader = [root stringByAppendingPathComponent:
+            @"Shims/TweakCorePrefsLoader.dylib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:prefsLoader])
+            [list addObject:prefsLoader];
+    }
     for (NSDictionary *entry in registry) {
         if (![entry isKindOfClass:NSDictionary.class]) continue;
         if (![entry[@"enabled"] boolValue]) continue;

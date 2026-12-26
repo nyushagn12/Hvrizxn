@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension TCDebPackage: Identifiable {
     public var id: String { packageID + "@" + version }
@@ -9,6 +10,7 @@ struct PackageManagerView: View {
     @State private var selectedTab = 0
     @State private var query = ""
     @State private var didLoad = false
+    @State private var showImporter = false
 
     var filteredPackages: [TCDebPackage] {
         guard !query.isEmpty else { return model.packages }
@@ -134,6 +136,39 @@ struct PackageManagerView: View {
             }
             .tabItem { Label("Installed", systemImage: "checkmark.circle.fill") }
             .tag(2)
+
+            NavigationStack {
+                List {
+                    Section("Trust Converter") {
+                        Text("Converts a .dylib into a real ad-hoc signed arm64/arm64e Mach-O: rebuilds the LC_CODE_SIGNATURE superblob and SHA-256 CodeDirectory. This does not patch SPTM; it only makes the library structurally signed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            showImporter = true
+                        } label: {
+                            Label("Choose .dylib to convert", systemImage: "signature")
+                        }
+                        Text(model.toolStatus)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Section("Translate & Simulate") {
+                        Text("Share a .deb into Hvrizxn or install from Packages. The translator supports ar/deb with tar, gzip, xz, zstd, bzip2, lz4, lzma payloads, transactional staging, rollback, path translation, Mach-O signing, preference bundles and RemoteCall JS import.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .navigationTitle("Tools")
+                .fileImporter(isPresented: $showImporter,
+                              allowedContentTypes: [.data],
+                              allowsMultipleSelection: false) { result in
+                    if case .success(let urls) = result, let url = urls.first {
+                        model.convertDylib(url)
+                    }
+                }
+            }
+            .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver.fill") }
+            .tag(3)
         }
         .tint(Color(red: 0.53, green: 0.36, blue: 1.0))
         .sheet(item: $model.selectedPackage) { pkg in
@@ -153,16 +188,7 @@ struct PackageRow: View {
     let pkg: TCDebPackage
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(LinearGradient(colors: [
-                        Color(red: 0.48, green: 0.30, blue: 1.0).opacity(0.9),
-                        Color(red: 0.20, green: 0.68, blue: 1.0).opacity(0.9)
-                    ], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 44, height: 44)
-                Image(systemName: "puzzlepiece.extension.fill")
-                    .foregroundStyle(.white)
-            }
+            PackageIcon(pkg: pkg, size: 44, corner: 12, font: 18)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(pkg.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
@@ -179,5 +205,54 @@ struct PackageRow: View {
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+
+struct PackageIcon: View {
+    let pkg: TCDebPackage
+    var size: CGFloat = 44
+    var corner: CGFloat = 12
+    var font: CGFloat = 18
+
+    var symbolName: String {
+        if !pkg.iconSymbol.isEmpty { return pkg.iconSymbol }
+        let hay = (pkg.name + " " + pkg.packageID + " " + pkg.section).lowercased()
+        if hay.contains("anim") { return "hare.fill" }
+        if hay.contains("fly") { return "airplane" }
+        if hay.contains("label") { return "tag.slash.fill" }
+        if hay.contains("dot") || hay.contains("badge") { return "circle.dashed" }
+        if hay.contains("pill") || hay.contains("status") { return "capsule.fill" }
+        return "puzzlepiece.extension.fill"
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(LinearGradient(colors: [
+                    Color(red: 0.48, green: 0.30, blue: 1.0).opacity(0.92),
+                    Color(red: 0.20, green: 0.68, blue: 1.0).opacity(0.92)
+                ], startPoint: .topLeading, endPoint: .bottomTrailing))
+            if !pkg.iconURL.isEmpty, let url = URL(string: pkg.iconURL) {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFill()
+                    case .failure(_):
+                        Image(systemName: symbolName).font(.system(size: font, weight: .semibold)).foregroundStyle(.white)
+                    case .empty:
+                        ProgressView().tint(.white).scaleEffect(0.7)
+                    @unknown default:
+                        EmptyView()
+                    }
+                }
+            } else {
+                Image(systemName: symbolName)
+                    .font(.system(size: font, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
 }

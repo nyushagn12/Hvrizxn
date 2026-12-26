@@ -6,6 +6,7 @@
 #import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/mount.h>
 #import <dirent.h>
 #import <unistd.h>
 
@@ -118,6 +119,36 @@ ssize_t tc_readlink(const char *path, char *buf, size_t bufsiz) {
     return orig ? orig(TCMappedPath(path), buf, bufsiz) : -1;
 }
 
+int tc_fstatat(int fd, const char *path, struct stat *buf, int flags) {
+    static int (*orig)(int, const char *, struct stat *, int) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "fstatat");
+    return orig ? orig(fd, TCMappedPath(path), buf, flags) : -1;
+}
+
+int tc_statfs(const char *path, struct statfs *buf) {
+    static int (*orig)(const char *, struct statfs *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "statfs");
+    return orig ? orig(TCMappedPath(path), buf) : -1;
+}
+
+int tc_rename(const char *from, const char *to) {
+    static int (*orig)(const char *, const char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "rename");
+    return orig ? orig(TCMappedPath(from), TCMappedPath(to)) : -1;
+}
+
+int tc_rmdir(const char *path) {
+    static int (*orig)(const char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "rmdir");
+    return orig ? orig(TCMappedPath(path)) : -1;
+}
+
+char *tc_realpath(const char *path, char *resolved) {
+    static char *(*orig)(const char *, char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "realpath");
+    return orig ? orig(TCMappedPath(path), resolved) : NULL;
+}
+
 __attribute__((used)) static struct {
     const void *replacement;
     const void *replacee;
@@ -132,4 +163,9 @@ __attribute__((used)) static struct {
     {(const void *)tc_unlink, (const void *)unlink},
     {(const void *)tc_mkdir, (const void *)mkdir},
     {(const void *)tc_readlink, (const void *)readlink},
+    {(const void *)tc_fstatat, (const void *)fstatat},
+    {(const void *)tc_statfs, (const void *)statfs},
+    {(const void *)tc_rename, (const void *)rename},
+    {(const void *)tc_rmdir, (const void *)rmdir},
+    {(const void *)tc_realpath, (const void *)realpath},
 };

@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *homepage;
 @property (nonatomic, copy) NSString *maintainer;
 @property (nonatomic, copy) NSString *depends;
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *controlFields;
 @property (nonatomic) BOOL nativeTweakCore;
 @property (nonatomic, copy, nullable) NSString *localPath;
 @property (nonatomic, strong) NSArray<NSString *> *tweakPaths;
@@ -27,16 +28,34 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSData * _Nullable TCGunzipData(NSData *data, NSError **error);
 FOUNDATION_EXPORT NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL, NSString *repoName);
 
+@interface TCDebSimulation : NSObject
+@property (nonatomic, strong, nullable) TCDebPackage *package;
+@property (nonatomic, copy) NSString *payloadCompression;
+@property (nonatomic, copy) NSArray<NSString *> *files;
+@property (nonatomic, copy) NSArray<NSString *> *dylibs;
+@property (nonatomic, copy) NSArray<NSString *> *warnings;
+@property (nonatomic, copy) NSArray<NSString *> *preferenceBundles;
+@property (nonatomic, copy) NSArray<NSString *> *remoteCallScripts;
+@property (nonatomic, copy) NSArray<NSString *> *signErrors;
+@property (nonatomic) NSUInteger totalExpandedBytes;
+@property (nonatomic) BOOL allDylibsSigned;
+@end
+
 @interface TCDeb : NSObject
 + (instancetype)shared;
 - (nullable TCDebPackage *)inspectDebAtPath:(NSString *)path error:(NSError **)error;
 - (BOOL)installDebAtPath:(NSString *)path
                logBlock:(void (^ _Nullable)(NSString *line))logBlock
                   error:(NSError **)error;
+- (nullable TCDebSimulation *)simulateDebAtPath:(NSString *)path
+                                       logBlock:(void (^ _Nullable)(NSString *line))logBlock
+                                          error:(NSError **)error;
+- (nullable NSString *)diagnoseArchiveAtPath:(NSString *)path;
 - (NSArray<TCDebPackage *> *)installedPackages;
 - (BOOL)uninstallPackageWithID:(NSString *)packageID error:(NSError **)error;
 - (NSArray<NSDictionary *> *)registeredTweaks;
 - (BOOL)setTweak:(NSString *)path enabled:(BOOL)enabled;
+- (nullable TCDebSimulation *)tcSimulate:(NSString *)path;
 - (nullable TCDebPackage *)tcInspect:(NSString *)path;
 - (BOOL)tcInstall:(NSString *)path;
 - (BOOL)tcUninstall:(NSString *)packageID;

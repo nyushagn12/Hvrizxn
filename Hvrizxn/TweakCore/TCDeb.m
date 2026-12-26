@@ -9,12 +9,15 @@
 #import <string.h>
 #import <unistd.h>
 #import <limits.h>
+#import <stdlib.h>
 
 extern char **environ;
 
 @interface TCDebPackage ()
-@property (nonatomic, copy) NSDictionary *controlFields;
 @property (nonatomic, copy) NSDictionary *rawFields;
+@end
+
+@implementation TCDebSimulation
 @end
 
 @implementation TCDebPackage
@@ -332,9 +335,12 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     NSUInteger len = plain.length;
     NSUInteger offset = 0;
     NSString *longName = nil;
+    NSString *longLink = nil;
     NSDictionary<NSString *, NSString *> *pax = nil;
+    NSDictionary<NSString *, NSString *> *globalPax = @{};
+    NSFileManager *fm = NSFileManager.defaultManager;
     while (offset + 512 <= len) {
-        const char *h = (const char *)bytes + offset;
+        const uint8_t *h = bytes + offset;
         char name[101] = {0}, prefix[156] = {0}, linkname[101] = {0};
         memcpy(name, h, 100);
         memcpy(linkname, h + 157, 100);
@@ -342,24 +348,56 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         char sizeBuf[13] = {0};
         memcpy(sizeBuf, h + 124, 12);
         unsigned long long size = strtoull(sizeBuf, NULL, 8);
+        // Base-256 size encoding (used for very large members).
+        if (h[124] & 0x80) {
+            size = 0;
+            for (int i = 1; i < 12; ++i) size = (size << 8) | h[124 + i];
+        }
         char modeBuf[9] = {0};
         memcpy(modeBuf, h + 100, 8);
         mode_t mode = (mode_t)strtoul(modeBuf, NULL, 8);
         char type = h[156];
+        const char *zero = "\0\0\0\0\0\0\0\0";
+        if (name[0] == 0 && memcmp(h, zero, 8) == 0) break;
+        // Validate the tar header checksum unless it is the old all-zero form.
+        char checksumBuf[9] = {0};
+        memcpy(checksumBuf, h + 148, 8);
+        long claimed = strtol(checksumBuf, NULL, 8);
+        unsigned long sum = 0;
+        BOOL allZero = YES;
+        for (int i = 0; i < 512; ++i) {
+            unsigned char c = (i >= 148 && i < 156) ? ' ' : h[i];
+            sum += c;
+            if (i != 148 && h[i] != 0) allZero = NO;
+        }
+        if (!allZero && claimed > 0 && (unsigned long)claimed != sum) {
+            if (error) *error = TCDebError(56,
+                [NSString stringWithFormat:@"corrupt tar header at %lu", (unsigned long)offset]);
+            return NO;
+        }
         offset += 512;
         if (offset + size > len) {
             if (error) *error = TCDebError(50, @"truncated tar member");
             return NO;
         }
-        NSData *payload = [plain subdataWithRange:NSMakeRange(offset, (NSUInteger)size)];
+        NSData *payload = size ? [plain subdataWithRange:NSMakeRange(offset, (NSUInteger)size)]
+                               : NSData.data;
         offset += (NSUInteger)((size + 511ULL) & ~511ULL);
-        if (name[0] == 0 && memcmp(h, "\0\0\0\0\0\0\0\0", 8) == 0) break;
 
         NSString *path = [NSString stringWithUTF8String:name] ?: @"";
         if (prefix[0]) path = [NSString stringWithFormat:@"%s/%s", prefix, name];
         if (type == 'L') {
             longName = [[NSString alloc] initWithData:payload
                                              encoding:NSUTF8StringEncoding];
+            longName = [longName stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"\0"]];
+            continue;
+        }
+        if (type == 'K') {
+            longLink = [[NSString alloc] initWithData:payload
+                                             encoding:NSUTF8StringEncoding];
+            longLink = [longLink stringByTrimmingCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"\0"]];
             continue;
         }
         if (type == 'x' || type == 'g') {
@@ -375,16 +413,23 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
                 out[[field substringToIndex:sp.location]] =
                     [rest substringFromIndex:eq.location + 1];
             }
-            if (type == 'x') pax = out;
+            if (type == 'g') {
+                NSMutableDictionary *merged = [globalPax mutableCopy];
+                [merged addEntriesFromDictionary:out];
+                globalPax = merged;
+            } else {
+                NSMutableDictionary *merged = [globalPax mutableCopy];
+                [merged addEntriesFromDictionary:out];
+                pax = merged;
+            }
             continue;
         }
-        if (longName.length) {
-            path = longName;
-            longName = nil;
-        }
-        if (pax[@"path"].length) path = pax[@"path"];
-        if (pax[@"linkpath"].length && linkname[0] == 0)
-            strlcpy(linkname, pax[@"linkpath"].UTF8String, sizeof(linkname));
+        NSDictionary *effectivePax = pax ?: globalPax;
+        if (longName.length) { path = longName; longName = nil; }
+        if (longLink.length) { strlcpy(linkname, longLink.UTF8String, sizeof(linkname)); longLink = nil; }
+        if (effectivePax[@"path"].length) path = effectivePax[@"path"];
+        if (effectivePax[@"linkpath"].length && linkname[0] == 0)
+            strlcpy(linkname, effectivePax[@"linkpath"].UTF8String, sizeof(linkname));
         pax = nil;
 
         NSString *normalized = TCNormalizeRelativePath(path);
@@ -398,37 +443,51 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
             return NO;
         }
         NSString *parent = [dest stringByDeletingLastPathComponent];
-        if (![NSFileManager.defaultManager createDirectoryAtPath:parent
-                                      withIntermediateDirectories:YES
-                                                       attributes:nil error:error])
-            return NO;
-        if (![parent isEqualToString:baseRoot] && fileLog) {
-            NSString *rel = [parent substringFromIndex:MIN(parent.length, baseRoot.length + 1)];
-            if (rel.length) { /* directories are implicit in files list */ }
-        }
+        if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES
+                            attributes:nil error:error]) return NO;
         if (type == '5') {
-            if (![NSFileManager.defaultManager createDirectoryAtPath:dest
-                                          withIntermediateDirectories:YES
-                                                           attributes:nil error:error])
-                return NO;
+            if (![fm createDirectoryAtPath:dest withIntermediateDirectories:YES
+                                 attributes:nil error:error]) return NO;
+            chmod(dest.fileSystemRepresentation, mode ? (mode & 07777) : 0755);
             continue;
         }
-        [NSFileManager.defaultManager removeItemAtPath:dest error:nil];
+        if (type == '3' || type == '4' || type == '6') continue; // devices/FIFO
+        [fm removeItemAtPath:dest error:nil];
         if (type == '2') {
             NSString *target = [NSString stringWithUTF8String:linkname] ?: @"";
-            if ([target hasPrefix:@"/var/jb"] || [target hasPrefix:@"/var/mobile/TweakCore"]) {
-                NSString *virtualTarget = [TCVirtualFS.shared resolvePackagePayloadPath:
-                    [target hasPrefix:@"/"] ? [target substringFromIndex:1] : target
-                    native:native baseRoot:baseRoot];
-                NSString *destDir = [dest stringByDeletingLastPathComponent];
-                target = TCRelativePathFromDirectory(destDir, virtualTarget);
+            NSString *destDir = [dest stringByDeletingLastPathComponent];
+            if ([target hasPrefix:@"/"]) {
+                BOOL mapIntoRootfs = [target hasPrefix:@"/var/jb"] ||
+                    [target hasPrefix:@"/var/mobile/TweakCore"] ||
+                    [target hasPrefix:@"/usr/"] || [target hasPrefix:@"/Library/"] ||
+                    [target hasPrefix:@"/Applications/"] || [target hasPrefix:@"/bin/"] ||
+                    [target hasPrefix:@"/sbin/"] || [target hasPrefix:@"/etc/"];
+                if (mapIntoRootfs) {
+                    NSString *virtualTarget = [TCVirtualFS.shared resolvePackagePayloadPath:
+                        [target substringFromIndex:1] native:native baseRoot:baseRoot];
+                    target = TCRelativePathFromDirectory(destDir, virtualTarget);
+                } else {
+                    target = target; // real system path
+                }
+            } else {
+                // Keep relative links relative, but reject anything that escapes
+                // the staging fakeroot.
+                NSString *combined = [destDir stringByAppendingPathComponent:target]
+                    .stringByStandardizingPath;
+                if (![combined isEqualToString:baseRoot] &&
+                    ![combined hasPrefix:[baseRoot stringByAppendingString:@"/"]]) {
+                    if (error) *error = TCDebError(57,
+                        [NSString stringWithFormat:@"symlink escapes fakeroot: %@ -> %@",
+                            normalized, target]);
+                    return NO;
+                }
             }
-            if (![NSFileManager.defaultManager createSymbolicLinkAtPath:dest
-                                                     withDestinationPath:target error:error])
+            if (![fm createSymbolicLinkAtPath:dest withDestinationPath:target error:error])
                 return NO;
         } else if (type == '1') {
-            NSString *link = [NSString stringWithUTF8String:linkname] ?: @"";
-            NSString *normLink = TCNormalizeRelativePath(link);
+            NSString *linkTarget = [NSString stringWithUTF8String:linkname] ?: @"";
+            if ([linkTarget hasPrefix:@"/"]) linkTarget = [linkTarget substringFromIndex:1];
+            NSString *normLink = TCNormalizeRelativePath(linkTarget);
             NSString *targetPath = normLink ? [TCVirtualFS.shared resolvePackagePayloadPath:normLink
                                                                                  native:native
                                                                                baseRoot:baseRoot]
@@ -436,7 +495,7 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
             if (!targetPath || link(targetPath.fileSystemRepresentation,
                                 dest.fileSystemRepresentation) != 0) {
                 if (error) *error = TCDebError(52,
-                    [NSString stringWithFormat:@"hardlink failed: %@ -> %@", dest, link]);
+                    [NSString stringWithFormat:@"hardlink failed: %@ -> %@", dest, linkTarget]);
                 return NO;
             }
         } else {
@@ -703,6 +762,41 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     }
     [registry writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
 
+    // Import Cyanide/RemoteCall JavaScript tweaks into TweakCore's RemoteTweaks
+    // directory so the runtime can execute translated remote-call payloads.
+    NSMutableArray<NSString *> *remoteScriptPaths = [NSMutableArray array];
+    for (NSString *rel in installedFiles) {
+        if (![rel.pathExtension.lowercaseString isEqualToString:@"js"]) continue;
+        NSString *src = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:rel];
+        NSData *js = [NSData dataWithContentsOfFile:src];
+        if (!js.length) continue;
+        NSString *text = [[NSString alloc] initWithData:js encoding:NSUTF8StringEncoding] ?: @"";
+        if (!([text containsString:@"r_msg"] || [text containsString:@"r_class"] ||
+              [text containsString:@"Native.callSymbol"] || [text containsString:@"RemoteCall"] ||
+              [text containsString:@"nativeCallBuff"])) continue;
+        NSString *dir = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"RemoteTweaks/%@", pkg.packageID]];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *dst = [dir stringByAppendingPathComponent:rel.lastPathComponent];
+        [fm removeItemAtPath:dst error:nil];
+        if ([fm copyItemAtPath:src toPath:dst error:nil])
+            [remoteScriptPaths addObject:dst];
+    }
+    if (remoteScriptPaths.count) {
+        NSString *plistPath = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
+            @"Config/remotetweaks.plist"];
+        NSMutableArray *remoteRegistry = [[NSArray arrayWithContentsOfFile:plistPath] mutableCopy]
+            ?: [NSMutableArray array];
+        [remoteRegistry filterUsingPredicate:[NSPredicate predicateWithBlock:
+            ^BOOL(NSDictionary *e, NSDictionary *b) {
+                return ![e[@"package"] isEqualToString:pkg.packageID];
+            }]];
+        [remoteRegistry addObject:@{@"package": pkg.packageID,
+                                    @"scripts": remoteScriptPaths,
+                                    @"enabled": @YES}];
+        [remoteRegistry writeToFile:plistPath atomically:YES];
+    }
+
     NSMutableArray *installed = [[NSArray arrayWithContentsOfFile:
         TCVirtualFS.shared.installedPlistPath] mutableCopy] ?: [NSMutableArray array];
     NSDictionary *record = @{
@@ -716,6 +810,7 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         @"homepage": pkg.homepage,
         @"native": @(pkg.nativeTweakCore),
         @"tweakPaths": tweakPaths,
+        @"remoteScripts": remoteScriptPaths,
         @"files": installedFiles,
         @"installedAt": @([[NSDate date] timeIntervalSince1970]),
     };
@@ -787,6 +882,178 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     [installed removeObjectAtIndex:idx];
     [installed writeToFile:TCVirtualFS.shared.installedPlistPath atomically:YES];
     return YES;
+}
+
+
+- (nullable NSString *)diagnoseArchiveAtPath:(NSString *)path {
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+    if (!data) return error.localizedDescription;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"path: %@\nsize: %lu bytes\nmagic: %@\n", path,
+        (unsigned long)data.length, TCArchiveCompressionName(data)];
+    const uint8_t *b = data.bytes;
+    [out appendString:@"head hex:"];
+    for (NSUInteger i = 0; i < MIN(data.length, (NSUInteger)32); ++i)
+        [out appendFormat:@" %02x", b[i]];
+    [out appendString:@"\n"];
+    NSDictionary<NSString *, NSData *> *members = [self arMembers:data error:&error];
+    if (!members) {
+        [out appendFormat:@"ar: %@\n", error.localizedDescription ?: @"failed"];
+        return out;
+    }
+    [out appendString:@"ar members:\n"];
+    for (NSString *name in [members.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSData *m = members[name];
+        [out appendFormat:@"  %@ (%lu bytes, detected %@)\n", name,
+            (unsigned long)m.length, TCArchiveCompressionName(m)];
+        if ([name hasPrefix:@"control.tar"] || [name hasPrefix:@"data.tar"]) {
+            NSError *derr = nil;
+            NSData *dec = TCDecompressArchivePayload(m, &derr);
+            if (dec) [out appendFormat:@"    decompressed %lu bytes, tar=%d\n",
+                (unsigned long)dec.length, TCDataLooksLikeTar(dec)];
+            else [out appendFormat:@"    DECOMPRESS ERROR: %@\n", derr.localizedDescription];
+        }
+    }
+    return out;
+}
+
+- (nullable TCDebSimulation *)simulateDebAtPath:(NSString *)path
+                                       logBlock:(void (^)(NSString *line))logBlock
+                                          error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [TCVirtualFS.shared prepareDirectories:nil];
+    NSData *data = [NSData dataWithContentsOfFile:path options:0 error:error];
+    if (!data) return nil;
+    NSDictionary<NSString *, NSData *> *members = [self arMembers:data error:error];
+    if (!members) return nil;
+    NSData *control = [self controlDataFromMembers:members name:nil error:error];
+    if (!control) return nil;
+    TCDebPackage *pkg = TCPackageFromFields(TCParseControl(control), nil, nil);
+    if (!pkg.packageID.length) {
+        if (error) *error = TCDebError(7, @"deb control has no Package field");
+        return nil;
+    }
+    NSString *dataKey = nil;
+    for (NSString *name in members) {
+        if ([name hasPrefix:@"data.tar"]) { dataKey = name; break; }
+    }
+    if (!dataKey) {
+        if (error) *error = TCDebError(8, @"data.tar missing");
+        return nil;
+    }
+    TCDebSimulation *sim = [TCDebSimulation new];
+    sim.package = pkg;
+    sim.payloadCompression = TCArchiveCompressionName(members[dataKey]);
+    if (logBlock) logBlock([NSString stringWithFormat:@"Simulating %@ %@ (%@)",
+        pkg.name, pkg.version, sim.payloadCompression]);
+    NSData *payload = [self decompressArchiveMember:dataKey member:members[dataKey]
+                                              error:error];
+    if (!payload) return nil;
+    if (!TCDataLooksLikeTar(payload)) {
+        if (error) *error = TCDebError(55, @"data archive is not a tar file");
+        return nil;
+    }
+    NSString *staging = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"Runtime/sim-%@", NSUUID.UUID.UUIDString]];
+    [fm createDirectoryAtPath:[staging stringByAppendingPathComponent:@"rootfs"]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSString *> *files = [NSMutableArray array];
+    BOOL ok = [self extractTar:payload native:pkg.nativeTweakCore baseRoot:staging
+                      fileLog:files error:error];
+    if (!ok) {
+        [fm removeItemAtPath:staging error:nil];
+        return nil;
+    }
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    NSMutableArray<NSString *> *dylibs = [NSMutableArray array];
+    NSMutableArray<NSString *> *prefs = [NSMutableArray array];
+    NSMutableArray<NSString *> *remote = [NSMutableArray array];
+    NSMutableArray<NSString *> *signErrors = [NSMutableArray array];
+    NSUInteger totalBytes = 0;
+    BOOL allSigned = YES;
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:staging];
+    for (NSString *rel in en) {
+        NSString *absPath = [staging stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        [fm fileExistsAtPath:absPath isDirectory:&isDir];
+        if (isDir) continue;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:absPath error:nil];
+        totalBytes += [attrs[NSFileSize] unsignedIntegerValue];
+        BOOL isSymlink = [attrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink];
+        NSString *ext = rel.pathExtension.lowercaseString;
+        if ([rel containsString:@"PreferenceBundles"] || [rel.pathExtension isEqualToString:@"bundle"])
+            [prefs addObject:rel];
+        if ([ext isEqualToString:@"js"]) {
+            NSString *text = [NSString stringWithContentsOfFile:absPath
+                encoding:NSUTF8StringEncoding error:nil] ?: @"";
+            if ([text containsString:@"r_msg"] || [text containsString:@"r_class"] ||
+                [text containsString:@"Native.callSymbol"] || [text containsString:@"RemoteCall"] ||
+                [text containsString:@"nativeCallBuff"]) {
+                [remote addObject:rel];
+            } else {
+                [warnings addObject:[NSString stringWithFormat:
+                    @"JavaScript payload %@ has no recognized Cyanide/RemoteCall API; kept as data.", rel]];
+            }
+        }
+        if (isSymlink) continue;
+        if ([ext isEqualToString:@"dylib"] ||
+            [rel containsString:@"DynamicLibraries"] || [rel containsString:@"TweakInject"]) {
+            NSDictionary *inspect = TCTrustInspectDylib(absPath);
+            if (inspect) {
+                [dylibs addObject:rel];
+                NSError *signError = nil;
+                if (TCTrustConvertDylib(absPath, &signError)) {
+                    NSDictionary *after = TCTrustInspectDylib(absPath);
+                    if (![after[@"signed"] boolValue]) {
+                        allSigned = NO;
+                        [signErrors addObject:[NSString stringWithFormat:
+                            @"%@: signed flag missing after conversion", rel]];
+                    }
+                } else {
+                    allSigned = NO;
+                    [signErrors addObject:[NSString stringWithFormat:@"%@: %@",
+                        rel, signError.localizedDescription ?: @"conversion failed"]];
+                }
+                NSString *plist = [[rel stringByDeletingPathExtension]
+                    stringByAppendingPathExtension:@"plist"];
+                if (![fm fileExistsAtPath:[staging stringByAppendingPathComponent:plist]])
+                    [warnings addObject:[NSString stringWithFormat:
+                        @"%@ has no filter plist; TweakCore will treat it as global.", rel]];
+            } else {
+                [warnings addObject:[NSString stringWithFormat:
+                    @"%@ is not a recognized 64-bit arm64 Mach-O dylib.", rel]];
+            }
+        }
+    }
+    if (pkg.nativeTweakCore)
+        [warnings addObject:@"Native TweakCore package: paths are installed without /var/jb translation."];
+    if (remote.count)
+        [warnings addObject:[NSString stringWithFormat:
+            @"%lu RemoteCall/Cyanide JS script(s) detected: included in translation plan.", (unsigned long)remote.count]];
+    if (!dylibs.count)
+        [warnings addObject:@"No injectable dylib found in payload."];
+    sim.files = files;
+    sim.dylibs = dylibs;
+    sim.preferenceBundles = prefs;
+    sim.remoteCallScripts = remote;
+    sim.warnings = warnings;
+    sim.signErrors = signErrors;
+    sim.totalExpandedBytes = totalBytes;
+    sim.allDylibsSigned = allSigned;
+    [fm removeItemAtPath:staging error:nil];
+    if (logBlock) logBlock([NSString stringWithFormat:
+        @"Simulation: %lu file(s), %lu dylib(s), signed=%d, %lu warning(s)",
+        (unsigned long)files.count, (unsigned long)dylibs.count, allSigned,
+        (unsigned long)warnings.count]);
+    return sim;
+}
+
+- (nullable TCDebSimulation *)tcSimulate:(NSString *)path {
+    NSError *error = nil;
+    TCDebSimulation *sim = [self simulateDebAtPath:path logBlock:nil error:&error];
+    _lastSimpleError = error.localizedDescription ?: @"";
+    return sim;
 }
 
 @end

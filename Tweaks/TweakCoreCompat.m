@@ -4,6 +4,12 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <mach/mach.h>
+#import <sys/mman.h>
+#import <string.h>
+#import <stdio.h>
 
 static NSString *TCRootPath(void) {
     const char *env = getenv("TWEAKCORE_ROOT");
@@ -81,6 +87,100 @@ kern_return_t bootstrap_register(mach_port_t bp, const char *service_name,
     if (!orig) orig = dlsym(RTLD_NEXT, "bootstrap_register");
     if (orig) return orig(bp, service_name, sp);
     return KERN_FAILURE;
+}
+
+
+// ---- MobileSubstrate / libhooker compatible API ----
+
+void *MSGetImageByName(const char *name) {
+    if (!name) return NULL;
+    void *handle = dlopen(name, RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle && name[0] != '/') {
+        NSString *path = [@"/var/jb/usr/lib/" stringByAppendingString:
+            [NSString stringWithUTF8String:name] ?: @""];
+        handle = dlopen(path.fileSystemRepresentation, RTLD_LAZY | RTLD_NOLOAD);
+    }
+    return handle;
+}
+
+void *MSFindSymbol(void *image, const char *name) {
+    if (!name) return NULL;
+    void *sym = dlsym(image ? image : RTLD_DEFAULT, name);
+    if (!sym && name[0] != '_') {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "_%s", name);
+        sym = dlsym(image ? image : RTLD_DEFAULT, buf);
+    }
+    return sym;
+}
+
+void MSHookMessageEx(Class cls, SEL sel, IMP replacement, IMP *result) {
+    if (!cls || !sel || !replacement) return;
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) {
+        // Try the metaclass for class methods.
+        Class meta = object_getClass(cls);
+        if (meta) method = class_getInstanceMethod(meta, sel);
+    }
+    if (!method) return;
+    IMP original = method_getImplementation(method);
+    if (result) *result = original;
+    method_setImplementation(method, replacement);
+}
+
+void MSHookFunction(void *symbol, void *replace, void **result) {
+    if (!symbol || !replace) return;
+    if (result) *result = NULL;
+    uint32_t *insns = (uint32_t *)symbol;
+    // Only hook when the first four instructions are position-independent.
+    for (int i = 0; i < 4; ++i) {
+        uint32_t insn = insns[i];
+        BOOL unsafe = NO;
+        if ((insn & 0xFC000000) == 0x14000000) unsafe = YES; // B
+        if ((insn & 0xFC000000) == 0x94000000) unsafe = YES; // BL
+        if ((insn & 0xFF000010) == 0x54000000) unsafe = YES; // B.cond
+        if ((insn & 0x7E000000) == 0x34000000) unsafe = YES; // CBZ/CBNZ
+        if ((insn & 0x7E000000) == 0x36000000) unsafe = YES; // TBZ/TBNZ
+        if ((insn & 0x9F000000) == 0x10000000) unsafe = YES; // ADR/ADRP
+        if ((insn & 0x3B000000) == 0x18000000) unsafe = YES; // LDR literal
+        if ((insn & 0xFE000000) == 0xD6000000) unsafe = YES; // BR/BLR/RET
+        if (unsafe) return;
+    }
+    size_t pageSize = 4096;
+    uintptr_t page = (uintptr_t)symbol & ~(pageSize - 1);
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page,
+        pageSize * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        kr = mprotect((void *)page, pageSize * 2,
+            PROT_READ | PROT_WRITE | PROT_EXEC);
+        if (kr != 0) return;
+    }
+    void *tramp = mmap(NULL, pageSize, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) {
+        vm_protect(mach_task_self(), (vm_address_t)page, pageSize * 2, false,
+            VM_PROT_READ | VM_PROT_EXECUTE);
+        return;
+    }
+    memcpy(tramp, symbol, 16);
+    uint32_t *t = (uint32_t *)((uint8_t *)tramp + 16);
+    t[0] = 0x58000050; // ldr x16, #8 (literal at +24)
+    t[1] = 0xD61F0200; // br x16
+    *(uint64_t *)((uint8_t *)tramp + 24) = (uint64_t)((uintptr_t)symbol + 16);
+    mprotect(tramp, pageSize, PROT_READ | PROT_EXEC);
+    uint32_t patch[4];
+    patch[0] = 0x58000050;
+    patch[1] = 0xD61F0200;
+    *(uint64_t *)&patch[2] = (uint64_t)(uintptr_t)replace;
+    memcpy(symbol, patch, 16);
+    __builtin___clear_cache((char *)symbol, (char *)symbol + 16);
+    __builtin___clear_cache((char *)tramp, (char *)tramp + 32);
+    kr = vm_protect(mach_task_self(), (vm_address_t)page, pageSize * 2,
+        false, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        mprotect((void *)page, pageSize * 2, PROT_READ | PROT_EXEC);
+    }
+    if (result) *result = tramp;
 }
 
 __attribute__((constructor)) static void TCCompatInit(void) {

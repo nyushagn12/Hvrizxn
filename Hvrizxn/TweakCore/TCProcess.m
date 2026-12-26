@@ -1,9 +1,12 @@
 #import "TCProcess.h"
 #import "TCKernel.h"
+#import <limits.h>
+#import <string.h>
 
 // iPhone14,2 / 24A446 Terminus profile KPF-derived layout.
 enum { TCProcPIDTBSDINFO = 3 };
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
+extern int proc_pidpath(int, void *, uint32_t);
 
 static const uint64_t kA15Allproc = 0xfffffff00ad74580ULL;
 static const uint32_t kProcPidOffset = 0x60;
@@ -64,12 +67,43 @@ typedef struct {
     return [NSString stringWithUTF8String:name] ?: @"";
 }
 
-- (uid_t)uidForPID:(pid_t)pid {
+- (nullable NSString *)executablePathForPID:(pid_t)pid {
+    char path[PATH_MAX] = {0};
+    if (proc_pidpath(pid, path, sizeof(path)) > 0)
+        return [NSString stringWithUTF8String:path];
+    return nil;
+}
+
+- (nullable NSString *)bundleIDForPID:(pid_t)pid {
+    NSString *path = [self executablePathForPID:pid];
+    if (!path) return nil;
+    NSString *infoPath = [[path stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+    return [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class]
+        ? info[@"CFBundleIdentifier"] : nil;
+}
+
+- (uid_t)uidForPID:(pid_t)pid proc:(uint64_t)proc {
     TCProcBSDInfo info = {0};
     int copied = proc_pidinfo(pid, TCProcPIDTBSDINFO, 0, &info,
                               (int)sizeof(info));
     if (copied == (int)sizeof(info) && info.pid == (uint32_t)pid)
         return info.uid;
+    // Fallback: read proc_ro->ucred->cr_uid from the kernel (read-only).
+    TCKernel *kernel = TCKernel.shared;
+    if (kernel.ready && proc) {
+        uint64_t procRo = [kernel read64OrZero:proc + 0x18];
+        if (procRo) {
+            uint64_t ucred = [kernel read64OrZero:procRo + 0x30];
+            if (ucred) {
+                uint32_t uid = 0;
+                if ([kernel readAddress:ucred + 0x4 buffer:&uid size:sizeof(uid)] &&
+                    uid < 65535)
+                    return (uid_t)uid;
+            }
+        }
+    }
     return (uid_t)-1;
 }
 
@@ -87,7 +121,9 @@ typedef struct {
             info.procAddress = proc;
             info.taskAddress = proc + kProcTaskOffset;
             info.name = [self nameAtProc:proc];
-            info.uid = [self uidForPID:(pid_t)pid];
+            info.uid = [self uidForPID:(pid_t)pid proc:proc];
+            info.executablePath = [self executablePathForPID:(pid_t)pid];
+            info.bundleIdentifier = [self bundleIDForPID:(pid_t)pid];
             if ([self isAllowedTarget:info]) [out addObject:info];
         }
         uint64_t next = [kernel read64OrZero:proc + kProcNextOffset];
@@ -110,7 +146,9 @@ typedef struct {
             info.procAddress = proc;
             info.taskAddress = proc + kProcTaskOffset;
             info.name = [self nameAtProc:proc];
-            info.uid = [self uidForPID:pid];
+            info.uid = [self uidForPID:pid proc:proc];
+            info.executablePath = [self executablePathForPID:pid];
+            info.bundleIdentifier = [self bundleIDForPID:pid];
             return info;
         }
         uint64_t next = [kernel read64OrZero:proc + kProcNextOffset];
@@ -140,10 +178,21 @@ typedef struct {
     if ([forbidden containsObject:process.name]) return NO;
     // Root daemons are never TweakCore targets.
     if (process.uid != (uid_t)-1) return process.uid == 501;
-    // If proc_pidinfo could not describe the process, only known mobile
-    // front-end processes are admitted.
-    return [process.name isEqualToString:@"SpringBoard"] ||
-           [process.name isEqualToString:@"Preferences"];
+    // If proc_pidinfo could not describe the process, admit known mobile
+    // front-end processes and app bundles whose executable path is a user app.
+    if ([process.name isEqualToString:@"SpringBoard"] ||
+        [process.name isEqualToString:@"Preferences"]) return YES;
+    NSString *path = process.executablePath;
+    if (!path) path = [self executablePathForPID:process.pid];
+    if (path.length && ([path containsString:@"/Applications/"] ||
+        [path containsString:@"/Bundle/Application/"] ||
+        [path containsString:@"/Containers/Bundle/"])) {
+        for (NSString *blocked in @[@"launchd", @"amfid", @"securityd",
+                                    @"installd", @"backboardd", @"watchdogd"])
+            if ([process.name isEqualToString:blocked]) return NO;
+        return YES;
+    }
+    return NO;
 }
 
 @end

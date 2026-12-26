@@ -45,6 +45,8 @@ targets:
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/xz"
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/zstd"
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/zstd/common"
+          - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/bzip2"
+          - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/lz4"
           - "$(SRCROOT)/Hvrizxn/Bridging"
         GCC_PREPROCESSOR_DEFINITIONS:
           - "$(inherited)"
@@ -76,10 +78,10 @@ targets:
           OUT="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/TweakCoreShims"
           mkdir -p "$OUT"
           SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          for name in TweakCorePathShim TweakCoreCompat TweakCoreHook; do
+          for name in TweakCorePathShim TweakCoreCompat TweakCoreHook TweakCorePrefsLoader TweakCoreRemoteCall; do
             xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
               -isysroot "$SDKROOT" -dynamiclib -fobjc-arc -O2 \
-              -framework Foundation \
+              -framework Foundation -framework UIKit -framework JavaScriptCore \
               "$SRCROOT/Tweaks/${name}.m" \
               -o "$OUT/${name}.dylib"
           done

@@ -5,6 +5,7 @@
 #import <sys/sysctl.h>
 #import <sys/time.h>
 #import <unistd.h>
+#import <stdio.h>
 
 @implementation TCKernel {
     BOOL _bulkOpen;
@@ -85,16 +86,26 @@
     krw_log_block_t logger = ^(NSString *line) {
         [weakSelf emit:line];
     };
-    int status = krw_init(logger);
-    if (status == KRWStatusSlideStaged) {
-        [self emit:@"[TweakCore] KASLR slide staged; completing initialization"];
+    int status = KRWStatusNotReady;
+    for (int attempt = 0; attempt < 3; ++attempt) {
         status = krw_init(logger);
+        if (status == KRWStatusSlideStaged) {
+            [self emit:@"[TweakCore] KASLR slide staged; completing initialization"];
+            status = krw_init(logger);
+        }
+        if (status == KRWStatusOK) break;
+        if (attempt < 2) {
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] krw_init attempt %d failed (%d: %@); retrying",
+                attempt + 1, status, krw_last_error() ?: @"unknown"]];
+            usleep(250000);
+        }
     }
     if (status != KRWStatusOK) {
         if (error) *error = [NSError errorWithDomain:@"TweakCore"
             code:2 userInfo:@{NSLocalizedDescriptionKey:
-                [NSString stringWithFormat:@"Terminus krw_init failed: %@",
-                    krw_last_error() ?: @"unknown"]}];
+                [NSString stringWithFormat:@"Terminus krw_init failed (%d): %@",
+                    status, krw_last_error() ?: @"unknown"]}];
         return NO;
     }
     KRWInfo info = krw_info();
@@ -113,6 +124,12 @@
             @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
     }
     _ready = YES;
+    NSString *state = [NSString stringWithFormat:
+        @"profile=%@\nslide=0x%llx\nbase=0x%llx\nbulk=%d\nboot=%@\n",
+        self.profileIdentifier, _kernelSlide, _kernelBase, _bulkOpen, boot];
+    [state writeToFile:[TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Runtime/kernel.state"]
+        atomically:YES encoding:NSUTF8StringEncoding error:nil];
     [self emit:[NSString stringWithFormat:
         @"[TweakCore] Terminus ready profile=%@ slide=0x%llx base=0x%llx",
         self.profileIdentifier, _kernelSlide, _kernelBase]];
@@ -126,6 +143,9 @@
     }
     krw_deinit();
     [NSFileManager.defaultManager removeItemAtPath:self.markerPath error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:
+        [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:@"Runtime/kernel.state"]
+        error:nil];
     _ready = NO;
 }
 

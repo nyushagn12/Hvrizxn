@@ -1,6 +1,7 @@
 #import "TCDeb.h"
 #import "TCCompression.h"
 #import "TCVirtualFS.h"
+#import "TCTrustConverter.h"
 #import <spawn.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
@@ -231,12 +232,36 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
 
 - (NSDictionary<NSString *, NSData *> *)arMembers:(NSData *)data error:(NSError **)error {
     const uint8_t *bytes = data.bytes;
-    if (data.length < 8 || memcmp(bytes, "!<arch>\n", 8) != 0) {
-        if (error) *error = TCDebError(1, @"not an ar archive");
+    NSUInteger magicOffset = NSNotFound;
+    if (data.length >= 8) {
+        for (NSUInteger i = 0; i + 8 <= MIN(data.length, (NSUInteger)4096); ++i) {
+            if (memcmp(bytes + i, "!<arch>\n", 8) == 0) { magicOffset = i; break; }
+        }
+    }
+    if (magicOffset == NSNotFound) {
+        // Some downloaders wrap a deb in a gzip/xz/zstd stream or save an HTML
+        // error page. Try real decompression first, then give a useful report.
+        NSData *unwrapped = nil;
+        if (data.length >= 2) unwrapped = TCDecompressArchivePayload(data, nil);
+        if (unwrapped && unwrapped.length >= 8) {
+            uint8_t *tmp = (uint8_t *)unwrapped.bytes;
+            for (NSUInteger i = 0; i + 8 <= unwrapped.length; ++i) {
+                if (memcmp(tmp + i, "!<arch>\n", 8) == 0) {
+                    return [self arMembers:unwrapped error:error];
+                }
+            }
+        }
+        NSString *preview = [[NSString alloc] initWithBytes:bytes
+            length:MIN(data.length, (NSUInteger)24)
+            encoding:NSISOLatin1StringEncoding] ?: @"";
+        preview = [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+        if (error) *error = TCDebError(1, ([NSString stringWithFormat:
+            @"not an ar/deb archive (size=%lu, magic=%@)",
+            (unsigned long)data.length, preview]));
         return nil;
     }
     NSMutableDictionary<NSString *, NSData *> *members = [NSMutableDictionary dictionary];
-    NSUInteger offset = 8;
+    NSUInteger offset = magicOffset + 8;
     NSString *gnuLongName = nil;
     while (offset + 60 <= data.length) {
         const char *h = (const char *)bytes + offset;
@@ -404,11 +429,11 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         } else if (type == '1') {
             NSString *link = [NSString stringWithUTF8String:linkname] ?: @"";
             NSString *normLink = TCNormalizeRelativePath(link);
-            NSString *target = normLink ? [TCVirtualFS.shared resolvePackagePayloadPath:normLink
+            NSString *targetPath = normLink ? [TCVirtualFS.shared resolvePackagePayloadPath:normLink
                                                                                  native:native
                                                                                baseRoot:baseRoot]
                                         : nil;
-            if (!target || link(target.fileSystemRepresentation,
+            if (!targetPath || link(targetPath.fileSystemRepresentation,
                                 dest.fileSystemRepresentation) != 0) {
                 if (error) *error = TCDebError(52,
                     [NSString stringWithFormat:@"hardlink failed: %@ -> %@", dest, link]);
@@ -649,6 +674,11 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         NSString *dylibAbs = [TCVirtualFS.shared.rootPath
             stringByAppendingPathComponent:rel];
         [tweakPaths addObject:dylibAbs];
+        NSError *signError = nil;
+        if (!TCTrustConvertDylib(dylibAbs, &signError) && logBlock) {
+            logBlock([NSString stringWithFormat:@"Trust converter: %@: %@",
+                rel, signError.localizedDescription ?: @"ad-hoc signing failed"]);
+        }
         NSString *plist = [[dylibAbs stringByDeletingPathExtension]
             stringByAppendingPathExtension:@"plist"];
         NSDictionary *filter = nil;

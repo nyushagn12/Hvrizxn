@@ -1,0 +1,15 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Real Mach-O ad-hoc code-signature converter.
+///
+/// Rebuilds a SHA-256 CodeDirectory for an arm64/arm64e dylib and writes a
+/// structurally valid LC_CODE_SIGNATURE superblob. This is the same format
+/// AMFI/cs_validate_codedirectory parses for ad-hoc signed libraries. It does
+/// not modify kernel/SPTM state and does not bypass SPTM; it makes the dylib
+/// a properly self-signed Mach-O so loaders that accept ad-hoc code accept it.
+FOUNDATION_EXPORT BOOL TCTrustConvertDylib(NSString *path, NSError **error);
+FOUNDATION_EXPORT NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path);
+
+NS_ASSUME_NONNULL_END

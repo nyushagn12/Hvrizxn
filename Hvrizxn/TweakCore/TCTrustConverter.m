@@ -5,6 +5,7 @@
 #import <unistd.h>
 #import <string.h>
 #import <stdlib.h>
+#import <CommonCrypto/CommonDigest.h>
 
 static NSError *TCTrustError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.TrustConverter" code:code
@@ -113,7 +114,234 @@ static void TCSHA256(const uint8_t *data, size_t len, uint8_t out[32]) {
 static uint64_t TCPageAlign(uint64_t v, uint64_t page) { return (v + page - 1) & ~(page - 1); }
 
 // Rewrites a thin 64-bit Mach-O as an ad-hoc signed binary.
-static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **error) {
+static NSData *TCSHA1Data(NSData *data) {
+    uint8_t digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(data.bytes, (CC_LONG)data.length, digest);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
+}
+static NSData *TCSHA256Data(NSData *data) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [NSData dataWithBytes:digest length:sizeof(digest)];
+}
+static NSString *TCXMLEscape(NSString *value) {
+    NSString *s = value ?: @"";
+    s = [s stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    s = [s stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+    s = [s stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+    s = [s stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
+    return s;
+}
+static NSString *TCStandardResourceRulesTail(void) {
+    static NSString *tail;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tail = @""
+        @"<key>rules</key>\n"
+        @"<dict>\n"
+        @"<key>^.*</key>\n"
+        @"<true/>\n"
+        @"<key>^.*\\.lproj/</key>\n"
+        @"<dict>\n"
+        @"<key>optional</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>1000</real>\n"
+        @"</dict>\n"
+        @"<key>^.*\\.lproj/locversion.plist$</key>\n"
+        @"<dict>\n"
+        @"<key>omit</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>1100</real>\n"
+        @"</dict>\n"
+        @"<key>^Base\\.lproj/</key>\n"
+        @"<dict>\n"
+        @"<key>weight</key>\n"
+        @"<real>1010</real>\n"
+        @"</dict>\n"
+        @"<key>^version.plist$</key>\n"
+        @"<true/>\n"
+        @"</dict>\n"
+        @"<key>rules2</key>\n"
+        @"<dict>\n"
+        @"<key>.*\\.dSYM($|/)</key>\n"
+        @"<dict>\n"
+        @"<key>weight</key>\n"
+        @"<real>11</real>\n"
+        @"</dict>\n"
+        @"<key>^(.*/)?\\.DS_Store$</key>\n"
+        @"<dict>\n"
+        @"<key>omit</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>2000</real>\n"
+        @"</dict>\n"
+        @"<key>^.*</key>\n"
+        @"<true/>\n"
+        @"<key>^.*\\.lproj/</key>\n"
+        @"<dict>\n"
+        @"<key>optional</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>1000</real>\n"
+        @"</dict>\n"
+        @"<key>^.*\\.lproj/locversion.plist$</key>\n"
+        @"<dict>\n"
+        @"<key>omit</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>1100</real>\n"
+        @"</dict>\n"
+        @"<key>^Base\\.lproj/</key>\n"
+        @"<dict>\n"
+        @"<key>weight</key>\n"
+        @"<real>1010</real>\n"
+        @"</dict>\n"
+        @"<key>^Info\\.plist$</key>\n"
+        @"<dict>\n"
+        @"<key>omit</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>20</real>\n"
+        @"</dict>\n"
+        @"<key>^PkgInfo$</key>\n"
+        @"<dict>\n"
+        @"<key>omit</key>\n"
+        @"<true/>\n"
+        @"<key>weight</key>\n"
+        @"<real>20</real>\n"
+        @"</dict>\n"
+        @"<key>^embedded\\.provisionprofile$</key>\n"
+        @"<dict>\n"
+        @"<key>weight</key>\n"
+        @"<real>20</real>\n"
+        @"</dict>\n"
+        @"<key>^version\\.plist$</key>\n"
+        @"<dict>\n"
+        @"<key>weight</key>\n"
+        @"<real>20</real>\n"
+        @"</dict>\n"
+        @"</dict>\n"
+        @"</dict>\n"
+        @"</plist>\n";
+    });
+    return tail;
+}
+static NSString *TCBundleRootForExecutable(NSString *path) {
+    NSArray<NSString *> *parts = path.pathComponents;
+    NSInteger bundleIndex = NSNotFound;
+    for (NSInteger i = (NSInteger)parts.count - 1; i >= 0; --i) {
+        NSString *part = parts[(NSUInteger)i];
+        if ([part isEqualToString:@"_CodeSignature"] ||
+            [part isEqualToString:@"Contents"]) continue;
+        if ([part hasSuffix:@".bundle"] || [part hasSuffix:@".appex"] ||
+            [part hasSuffix:@".framework"]) {
+            bundleIndex = i;
+            break;
+        }
+    }
+    if (bundleIndex == NSNotFound || bundleIndex + 1 >= (NSInteger)parts.count)
+        return nil;
+    NSString *bundleRoot = [[parts subarrayWithRange:
+        NSMakeRange(0, (NSUInteger)bundleIndex + 1)] componentsJoinedByString:@"/"];
+    if ([bundleRoot hasPrefix:@"//"]) bundleRoot = [bundleRoot substringFromIndex:1];
+    NSString *infoPath = [bundleRoot stringByAppendingPathComponent:@"Info.plist"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:infoPath]) {
+        infoPath = [[bundleRoot stringByAppendingPathComponent:@"Contents"]
+            stringByAppendingPathComponent:@"Info.plist"];
+    }
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+    NSString *exe = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class]
+        ? info[@"CFBundleExecutable"] : nil;
+    if (!exe.length) return nil;
+    NSString *flatExe = [bundleRoot stringByAppendingPathComponent:exe];
+    NSString *macExe = [[[bundleRoot stringByAppendingPathComponent:@"Contents"]
+        stringByAppendingPathComponent:@"MacOS"] stringByAppendingPathComponent:exe];
+    NSString *stdPath = path.stringByStandardizingPath;
+    if ([stdPath isEqualToString:flatExe.stringByStandardizingPath] ||
+        [stdPath isEqualToString:macExe.stringByStandardizingPath])
+        return bundleRoot;
+    return nil;
+}
+static NSArray<NSData *> * _Nullable TCBuildBundleResourceEnvelope(NSString *executablePath,
+                                                                   NSError **error) {
+    NSString *bundleRoot = TCBundleRootForExecutable(executablePath);
+    if (!bundleRoot) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *infoPath = [bundleRoot stringByAppendingPathComponent:@"Info.plist"];
+    NSString *resDir = [bundleRoot stringByAppendingPathComponent:@"_CodeSignature"];
+    if (![fm fileExistsAtPath:infoPath]) {
+        NSString *contents = [bundleRoot stringByAppendingPathComponent:@"Contents"];
+        infoPath = [contents stringByAppendingPathComponent:@"Info.plist"];
+        resDir = [contents stringByAppendingPathComponent:@"_CodeSignature"];
+    }
+    NSData *infoData = [NSData dataWithContentsOfFile:infoPath];
+    if (!infoData) {
+        if (error) *error = TCTrustError(70, @"bundle Info.plist is missing");
+        return nil;
+    }
+    NSString *stdExe = executablePath.stringByStandardizingPath;
+    NSString *stdRoot = bundleRoot.stringByStandardizingPath;
+    NSString *execRel = [stdExe hasPrefix:[stdRoot stringByAppendingString:@"/"]]
+        ? [stdExe substringFromIndex:stdRoot.length + 1] : stdExe.lastPathComponent;
+    NSMutableArray<NSString *> *resourceRels = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:bundleRoot];
+    for (NSString *rel in en) {
+        if ([rel hasPrefix:@"_CodeSignature/"] ||
+            [rel isEqualToString:@"_CodeSignature"]) continue;
+        if ([rel isEqualToString:execRel] || [rel.lastPathComponent isEqualToString:@".DS_Store"])
+            continue;
+        NSString *abs = [bundleRoot stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        [fm fileExistsAtPath:abs isDirectory:&isDir];
+        if (isDir) continue;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:abs error:nil];
+        if ([attrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) continue;
+        [resourceRels addObject:rel];
+    }
+    [resourceRels sortUsingSelector:@selector(compare:)];
+    NSMutableString *filesXML = [NSMutableString string];
+    NSMutableString *files2XML = [NSMutableString string];
+    for (NSString *rel in resourceRels) {
+        NSString *abs = [bundleRoot stringByAppendingPathComponent:rel];
+        NSData *data = [NSData dataWithContentsOfFile:abs];
+        if (!data) continue;
+        NSData *sha1 = TCSHA1Data(data);
+        NSData *sha256 = TCSHA256Data(data);
+        [filesXML appendFormat:@"\t\t<key>%@</key>\n\t\t<data>\n\t\t%@\n\t\t</data>\n",
+            TCXMLEscape(rel), [sha1 base64EncodedStringWithOptions:0]];
+        if (![rel isEqualToString:@"Info.plist"]) {
+            [files2XML appendFormat:
+                @"\t\t<key>%@</key>\n\t\t<dict>\n\t\t\t<key>hash</key>\n\t\t\t<data>%@</data>\n\t\t\t<key>hash2</key>\n\t\t\t<data>%@</data>\n\t\t</dict>\n",
+                TCXMLEscape(rel), [sha1 base64EncodedStringWithOptions:0],
+                [sha256 base64EncodedStringWithOptions:0]];
+        }
+    }
+    NSString *xml = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "<key>files</key>\n<dict>\n%@\t</dict>\n"
+        "<key>files2</key>\n<dict>\n%@\t</dict>\n"
+        "%@",
+        filesXML, files2XML, TCStandardResourceRulesTail()];
+    [fm createDirectoryAtPath:resDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *resPath = [resDir stringByAppendingPathComponent:@"CodeResources"];
+    NSData *resData = [xml dataUsingEncoding:NSUTF8StringEncoding];
+    if (![resData writeToFile:resPath atomically:YES]) {
+        if (error) *error = TCTrustError(71, @"could not write bundle CodeResources");
+        return nil;
+    }
+    const uint8_t reqBytes[12] = {
+        0xfa, 0xde, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x0c,
+        0x00, 0x00, 0x00, 0x00
+    };
+    NSData *reqData = [NSData dataWithBytes:reqBytes length:sizeof(reqBytes)];
+    return @[ TCSHA256Data(infoData), TCSHA256Data(reqData), TCSHA256Data(resData) ];
+}
+
+static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSArray<NSData *> *specialHashes, NSError **error) {
     if (mach.length < sizeof(struct mach_header_64)) {
         if (error) *error = TCTrustError(1, @"file is too small to be a Mach-O dylib");
         return NO;
@@ -207,12 +435,14 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
     if (!identifier.length) identifier = @"tweakcore.dylib";
     NSData *identData = [identifier dataUsingEncoding:NSUTF8StringEncoding];
     uint32_t identOffset = 0x58;
-    uint32_t hashOffset = (uint32_t)((identOffset + identData.length + 1 + 3) & ~3u);
+    uint32_t nSpecial = specialHashes.count >= 3 ? 3 : 0;
+    uint32_t hashOffset = identOffset + (uint32_t)identData.length + 1 + nSpecial * 32;
     uint32_t pageSize = 4096;
     uint32_t nCodeSlots = (uint32_t)((codeLimit + pageSize - 1) / pageSize);
     if (nCodeSlots == 0) nCodeSlots = 1;
     uint32_t cdLength = hashOffset + nCodeSlots * 32;
-    uint32_t superLength = 12 + 8 + cdLength;
+    uint32_t reqLen = nSpecial >= 2 ? 12 : 0;
+    uint32_t superLength = 12 + 8 * (reqLen ? 2 : 1) + cdLength + reqLen;
     NSMutableData *sig = [NSMutableData dataWithLength:superLength];
 
     // Finalize every Mach-O header field that will be covered by the page
@@ -227,9 +457,13 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
     uint8_t *s = sig.mutableBytes;
     TCWriteBE32(s + 0, 0xfade0cc0);
     TCWriteBE32(s + 4, superLength);
-    TCWriteBE32(s + 8, 1);
+    TCWriteBE32(s + 8, reqLen ? 2 : 1);
     TCWriteBE32(s + 12, 0); // CSSLOT_CODEDIRECTORY
     TCWriteBE32(s + 16, 20);
+    if (reqLen) {
+        TCWriteBE32(s + 20, 2); // CSSLOT_REQUIREMENTS
+        TCWriteBE32(s + 24, 20 + cdLength);
+    }
     uint8_t *cd = s + 20;
     TCWriteBE32(cd + 0, 0xfade0c02);
     TCWriteBE32(cd + 4, cdLength);
@@ -237,7 +471,7 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
     TCWriteBE32(cd + 12, 0x2 /* CS_ADHOC */);
     TCWriteBE32(cd + 16, hashOffset);
     TCWriteBE32(cd + 20, identOffset);
-    TCWriteBE32(cd + 24, 0);
+    TCWriteBE32(cd + 24, nSpecial);
     TCWriteBE32(cd + 28, nCodeSlots);
     TCWriteBE32(cd + 32, (uint32_t)codeLimit);
     cd[36] = 32;
@@ -254,6 +488,18 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
     TCWriteBE64(cd + 80, 0);
     memcpy(cd + identOffset, identData.bytes, identData.length);
     cd[identOffset + identData.length] = 0;
+    if (nSpecial >= 3) {
+        for (uint32_t j = 1; j <= nSpecial; ++j) {
+            NSData *hash = specialHashes[j - 1];
+            if (hash.length >= 32)
+                memcpy(cd + hashOffset - j * 32, hash.bytes, 32);
+        }
+        const uint8_t reqBytes[12] = {
+            0xfa, 0xde, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x0c,
+            0x00, 0x00, 0x00, 0x00
+        };
+        memcpy(s + 20 + cdLength, reqBytes, sizeof(reqBytes));
+    }
     for (uint32_t i = 0; i < nCodeSlots; ++i) {
         uint64_t pageOff = (uint64_t)i * pageSize;
         size_t pageLen = (size_t)MIN((uint64_t)pageSize, codeLimit - pageOff);
@@ -273,7 +519,7 @@ static BOOL TCIsFatData(NSData *data) {
 }
 
 // Sign every arm64/arm64e slice in a fat binary, keeping the fat layout.
-static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **error) {
+static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSArray<NSData *> *specialHashes, NSError **error) {
     if (mach.length < 8) {
         if (error) *error = TCTrustError(10, @"truncated fat header");
         return NO;
@@ -328,7 +574,7 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
         if (slices[i].cputype != CPU_TYPE_ARM64) continue;
         NSString *sliceIdent = [NSString stringWithFormat:@"%@.slice%u", identifier, i];
         NSError *sliceError = nil;
-        if (!TCSignThinData(keepAlive[slices[i].keepIndex], sliceIdent, &sliceError)) {
+        if (!TCSignThinData(keepAlive[slices[i].keepIndex], sliceIdent, specialHashes, &sliceError)) {
             free(slices);
             if (error) *error = sliceError;
             return NO;
@@ -666,8 +912,14 @@ BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
     NSMutableData *mach = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
     if (!mach) return NO;
     NSString *identifier = path.lastPathComponent ?: @"tweakcore.dylib";
-    BOOL ok = TCIsFatData(mach) ? TCSignFatData(mach, identifier, error)
-                                : TCSignThinData(mach, identifier, error);
+    NSError *envelopeError = nil;
+    NSArray<NSData *> *specialHashes = TCBuildBundleResourceEnvelope(path, &envelopeError);
+    if (!specialHashes && envelopeError) {
+        if (error) *error = envelopeError;
+        return NO;
+    }
+    BOOL ok = TCIsFatData(mach) ? TCSignFatData(mach, identifier, specialHashes, error)
+                                : TCSignThinData(mach, identifier, specialHashes, error);
     if (!ok) return NO;
     if (![mach writeToFile:path options:NSDataWritingAtomic error:error]) return NO;
     chmod(path.fileSystemRepresentation, st.st_mode & 07777);

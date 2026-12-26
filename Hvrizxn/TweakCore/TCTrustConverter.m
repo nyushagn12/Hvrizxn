@@ -442,7 +442,11 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSArray<NS
     if (nCodeSlots == 0) nCodeSlots = 1;
     uint32_t cdLength = hashOffset + nCodeSlots * 32;
     uint32_t reqLen = nSpecial >= 2 ? 12 : 0;
-    uint32_t superLength = 12 + 8 * (reqLen ? 2 : 1) + cdLength + reqLen;
+    uint32_t blobCount = reqLen ? 2 : 1;
+    uint32_t headerSize = 12 + 8 * blobCount;
+    uint32_t cdOffset = headerSize;
+    uint32_t reqOffset = cdOffset + cdLength;
+    uint32_t superLength = reqOffset + reqLen;
     NSMutableData *sig = [NSMutableData dataWithLength:superLength];
 
     // Finalize every Mach-O header field that will be covered by the page
@@ -457,14 +461,14 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSArray<NS
     uint8_t *s = sig.mutableBytes;
     TCWriteBE32(s + 0, 0xfade0cc0);
     TCWriteBE32(s + 4, superLength);
-    TCWriteBE32(s + 8, reqLen ? 2 : 1);
+    TCWriteBE32(s + 8, blobCount);
     TCWriteBE32(s + 12, 0); // CSSLOT_CODEDIRECTORY
-    TCWriteBE32(s + 16, 20);
+    TCWriteBE32(s + 16, cdOffset);
     if (reqLen) {
         TCWriteBE32(s + 20, 2); // CSSLOT_REQUIREMENTS
-        TCWriteBE32(s + 24, 20 + cdLength);
+        TCWriteBE32(s + 24, reqOffset);
     }
-    uint8_t *cd = s + 20;
+    uint8_t *cd = s + cdOffset;
     TCWriteBE32(cd + 0, 0xfade0c02);
     TCWriteBE32(cd + 4, cdLength);
     TCWriteBE32(cd + 8, 0x20400);
@@ -498,7 +502,7 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSArray<NS
             0xfa, 0xde, 0x0c, 0x01, 0x00, 0x00, 0x00, 0x0c,
             0x00, 0x00, 0x00, 0x00
         };
-        memcpy(s + 20 + cdLength, reqBytes, sizeof(reqBytes));
+        memcpy(s + reqOffset, reqBytes, sizeof(reqBytes));
     }
     for (uint32_t i = 0; i < nCodeSlots; ++i) {
         uint64_t pageOff = (uint64_t)i * pageSize;

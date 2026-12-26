@@ -634,7 +634,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
             @"cy+cpu.arm64", @"cy+kernel.darwin", @"firmware-sbin",
             @"com.hvrizxn.tweakcore", @"libcolorpicker", @"libcephei",
             @"com.opa334.ccsupport", @"openssh", @"uikittools", @"apt",
-            @"libactivator", @"libstatusbar", @"applist", @"libbulletin",
+            @"libactivator", @"libstatusbar", @"applist", @"libbulletin"
         ]]);
     });
     NSMutableSet<NSString *> *available = [NSMutableSet setWithSet:builtinDeps];

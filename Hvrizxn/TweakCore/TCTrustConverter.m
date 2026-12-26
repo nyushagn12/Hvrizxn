@@ -214,6 +214,16 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
     uint32_t cdLength = hashOffset + nCodeSlots * 32;
     uint32_t superLength = 12 + 8 + cdLength;
     NSMutableData *sig = [NSMutableData dataWithLength:superLength];
+
+    // Finalize every Mach-O header field that will be covered by the page
+    // hashes BEFORE hashing page 0.
+    sigCmd->dataoff = (uint32_t)dataoff;
+    sigCmd->datasize = superLength;
+    if (linkedit) {
+        uint64_t finalLength = dataoff + superLength;
+        linkedit->filesize = finalLength - linkedit->fileoff;
+        linkedit->vmsize = TCPageAlign(linkedit->filesize, 0x4000);
+    }
     uint8_t *s = sig.mutableBytes;
     TCWriteBE32(s + 0, 0xfade0cc0);
     TCWriteBE32(s + 4, superLength);
@@ -251,27 +261,7 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
         TCSHA256((const uint8_t *)mach.bytes + pageOff, pageLen, digest);
         memcpy(cd + hashOffset + i * 32, digest, 32);
     }
-    sigCmd->dataoff = (uint32_t)dataoff;
-    sigCmd->datasize = (uint32_t)sig.length;
     [mach appendData:sig];
-    // Re-scan __LINKEDIT after append to keep pointer valid.
-    linkedit = NULL;
-    hdr = mach.bytes;
-    scan = sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
-        if (scan + sizeof(struct load_command) > mach.length) break;
-        struct load_command *lc = (struct load_command *)((uint8_t *)mach.mutableBytes + scan);
-        if (lc->cmdsize < sizeof(struct load_command) || scan + lc->cmdsize > mach.length) break;
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strncmp(seg->segname, "__LINKEDIT", 16) == 0) linkedit = seg;
-        }
-        scan += lc->cmdsize;
-    }
-    if (linkedit) {
-        linkedit->filesize = (uint64_t)mach.length - linkedit->fileoff;
-        linkedit->vmsize = TCPageAlign(linkedit->filesize, 0x4000);
-    }
     return YES;
 }
 

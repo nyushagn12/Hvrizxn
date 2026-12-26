@@ -34,6 +34,7 @@ jobs:
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           APP="build/DerivedData/Build/Products/Release-iphoneos/Hvrizxn.app"
+          cp Hvrizxn/Resources/Terminus/*.hwx "$APP/"
           rm -rf build/Payload && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           (cd build && rm -f Hvrizxn.ipa hvrizxn-version-1.ipa && zip -qry hvrizxn-version-1.ipa Payload && ln -s hvrizxn-version-1.ipa Hvrizxn.ipa)

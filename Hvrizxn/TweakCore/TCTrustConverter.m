@@ -147,7 +147,7 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
         }
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            const struct section_64 *sects = (const struct section_64 *)(lc + 1);
+            const struct section_64 *sects = (const struct section_64 *)(seg + 1);
             for (uint32_t s = 0; s < seg->nsects; ++s)
                 if (sects[s].offset > 0 && sects[s].offset < firstSectionOffset)
                     firstSectionOffset = sects[s].offset;
@@ -483,7 +483,7 @@ static BOOL TCRewriteThinDependencies(NSMutableData *mach,
         }
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            const struct section_64 *sects = (const struct section_64 *)(lc + 1);
+            const struct section_64 *sects = (const struct section_64 *)(seg + 1);
             for (uint32_t s = 0; s < seg->nsects; ++s)
                 if (sects[s].offset > 0 && sects[s].offset < firstSectionOffset)
                     firstSectionOffset = sects[s].offset;

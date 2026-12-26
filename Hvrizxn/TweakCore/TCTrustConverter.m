@@ -396,6 +396,276 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
     return YES;
 }
 
+static NSString *TCRelativeBetweenDirs(NSString *fromDir, NSString *toPath) {
+    NSArray<NSString *> *from = [fromDir pathComponents];
+    NSArray<NSString *> *to = [toPath pathComponents];
+    NSUInteger common = 0;
+    while (common < from.count && common < to.count &&
+           [from[common] isEqualToString:to[common]]) common++;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSUInteger i = common; i < from.count; ++i)
+        if ([from[i] length]) [out addObject:@".."];
+    for (NSUInteger i = common; i < to.count; ++i)
+        if ([to[i] length]) [out addObject:to[i]];
+    return [out componentsJoinedByString:@"/"] ?: @"";
+}
+
+static NSString *TCRewriteDependencyName(NSString *oldName,
+                                         NSString *relativeDylibPath,
+                                         NSString *rootPath) {
+    if (![oldName isKindOfClass:NSString.class] || !oldName.length) return oldName;
+    NSString *targetAbs = nil;
+    BOOL forceFakeroot = NO;
+    if ([oldName hasPrefix:@"/var/jb/"]) {
+        NSString *rest = [oldName substringFromIndex:@"/var/jb/".length];
+        targetAbs = [[rootPath stringByAppendingPathComponent:@"rootfs/var/jb"]
+            stringByAppendingPathComponent:rest];
+        forceFakeroot = YES;
+    } else if ([oldName hasPrefix:@"/usr/lib/"] ||
+               [oldName hasPrefix:@"/Library/"] ||
+               [oldName hasPrefix:@"/Applications/"] ||
+               [oldName hasPrefix:@"/etc/"] ||
+               [oldName hasPrefix:@"/bin/"] ||
+               [oldName hasPrefix:@"/sbin/"]) {
+        NSString *rest = [oldName substringFromIndex:1];
+        NSString *candidate = [[rootPath stringByAppendingPathComponent:@"rootfs/var/jb"]
+            stringByAppendingPathComponent:rest];
+        NSArray<NSString *> *compatNames = @[
+            @"libsubstrate.dylib", @"libhooker.dylib", @"libSandy.dylib",
+            @"librocketbootstrap.dylib", @"libpreferenceloader.dylib",
+            @"libblacklist.dylib"
+        ];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:candidate] ||
+            [compatNames containsObject:oldName.lastPathComponent]) {
+            targetAbs = candidate;
+            forceFakeroot = YES;
+        }
+    }
+    if (!forceFakeroot || !targetAbs) return oldName;
+    NSString *dylibDirAbs = [rootPath stringByAppendingPathComponent:
+        [relativeDylibPath stringByDeletingLastPathComponent]];
+    NSString *rel = TCRelativeBetweenDirs(dylibDirAbs, targetAbs);
+    if (!rel.length || [rel isEqualToString:oldName.lastPathComponent]) {
+        // Fall back to a loader-relative path to the target file.
+        rel = TCRelativeBetweenDirs(dylibDirAbs, targetAbs);
+    }
+    if (!rel.length) return oldName;
+    return [@"@loader_path/" stringByAppendingString:rel];
+}
+
+static BOOL TCRewriteThinDependencies(NSMutableData *mach,
+                                      NSString *relativeDylibPath,
+                                      NSString *rootPath,
+                                      NSError **error) {
+    if (mach.length < sizeof(struct mach_header_64)) {
+        if (error) *error = TCTrustError(50, @"Mach-O is too small");
+        return NO;
+    }
+    struct mach_header_64 *mh = mach.mutableBytes;
+    if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_ARM64) {
+        if (error) *error = TCTrustError(51, @"not a 64-bit arm64 Mach-O");
+        return NO;
+    }
+    uint32_t ncmds = mh->ncmds;
+    uint32_t oldSize = mh->sizeofcmds;
+    if (sizeof(struct mach_header_64) + oldSize > mach.length) {
+        if (error) *error = TCTrustError(52, @"truncated load commands");
+        return NO;
+    }
+    uint64_t firstSectionOffset = UINT64_MAX;
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (off + sizeof(struct load_command) > mach.length) break;
+        const struct load_command *lc = (const struct load_command *)((const uint8_t *)mach.bytes + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > mach.length) {
+            if (error) *error = TCTrustError(53, @"corrupt load command");
+            return NO;
+        }
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sects = (const struct section_64 *)(lc + 1);
+            for (uint32_t s = 0; s < seg->nsects; ++s)
+                if (sects[s].offset > 0 && sects[s].offset < firstSectionOffset)
+                    firstSectionOffset = sects[s].offset;
+        }
+        off += lc->cmdsize;
+    }
+    if (firstSectionOffset == UINT64_MAX) firstSectionOffset = mach.length;
+
+    NSMutableData *newCmds = [NSMutableData data];
+    BOOL changed = NO;
+    off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        const struct load_command *lc = (const struct load_command *)((const uint8_t *)mach.bytes + off);
+        BOOL isDylib = lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB ||
+            lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LOAD_UPWARD_DYLIB ||
+            lc->cmd == LC_LAZY_LOAD_DYLIB;
+        if (!isDylib || lc->cmdsize < sizeof(struct dylib_command)) {
+            [newCmds appendBytes:lc length:lc->cmdsize];
+            off += lc->cmdsize;
+            continue;
+        }
+        const struct dylib_command *dc = (const struct dylib_command *)lc;
+        uint32_t nameOff = dc->dylib.name.offset;
+        if (nameOff < sizeof(struct dylib_command) || nameOff >= lc->cmdsize) {
+            [newCmds appendBytes:lc length:lc->cmdsize];
+            off += lc->cmdsize;
+            continue;
+        }
+        const char *namePtr = (const char *)lc + nameOff;
+        size_t maxLen = lc->cmdsize - nameOff;
+        if (!memchr(namePtr, 0, maxLen)) {
+            [newCmds appendBytes:lc length:lc->cmdsize];
+            off += lc->cmdsize;
+            continue;
+        }
+        NSString *oldName = [NSString stringWithUTF8String:namePtr] ?: @"";
+        NSString *newName = TCRewriteDependencyName(oldName, relativeDylibPath, rootPath);
+        if (![newName isEqualToString:oldName]) {
+            changed = YES;
+            NSData *newUtf8 = [newName dataUsingEncoding:NSUTF8StringEncoding];
+            uint32_t newSize = (uint32_t)((nameOff + newUtf8.length + 1 + 7) & ~7u);
+            NSMutableData *cmdData = [NSMutableData dataWithLength:newSize];
+            uint8_t *dst = cmdData.mutableBytes;
+            memcpy(dst, lc, MIN((size_t)nameOff, (size_t)lc->cmdsize));
+            memcpy(dst + nameOff, newUtf8.bytes, newUtf8.length);
+            dst[nameOff + newUtf8.length] = 0;
+            ((struct dylib_command *)dst)->cmdsize = newSize;
+            [newCmds appendData:cmdData];
+        } else {
+            [newCmds appendBytes:lc length:lc->cmdsize];
+        }
+        off += lc->cmdsize;
+    }
+    if (!changed) return YES;
+    if (sizeof(struct mach_header_64) + newCmds.length > firstSectionOffset) {
+        if (error) *error = TCTrustError(54,
+            @"not enough Mach-O header padding to rewrite dylib dependencies");
+        return NO;
+    }
+    uint32_t newSize = (uint32_t)newCmds.length;
+    [mach replaceBytesInRange:NSMakeRange(sizeof(struct mach_header_64), newSize)
+                     withBytes:newCmds.bytes length:newSize];
+    if (oldSize > newSize) {
+        uint32_t clear = oldSize - newSize;
+        NSMutableData *zero = [NSMutableData dataWithLength:clear];
+        [mach replaceBytesInRange:NSMakeRange(sizeof(struct mach_header_64) + newSize, clear)
+                        withBytes:zero.bytes length:clear];
+    }
+    mh = mach.mutableBytes;
+    mh->sizeofcmds = newSize;
+    return YES;
+}
+
+static BOOL TCRewriteFatDependencies(NSMutableData *mach,
+                                     NSString *relativeDylibPath,
+                                     NSString *rootPath,
+                                     NSError **error) {
+    if (mach.length < 8) {
+        if (error) *error = TCTrustError(55, @"truncated fat header");
+        return NO;
+    }
+    const uint8_t *b = mach.bytes;
+    BOOL is64 = b[3] == 0xbf;
+    uint32_t nfat = TCReadBE32(b + 4);
+    if (!nfat || nfat > 32) {
+        if (error) *error = TCTrustError(56, @"invalid fat header");
+        return NO;
+    }
+    size_t entrySize = is64 ? 32 : 20;
+    size_t tableEnd = 8 + (size_t)nfat * entrySize;
+    if (tableEnd > mach.length) {
+        if (error) *error = TCTrustError(57, @"truncated fat table");
+        return NO;
+    }
+    typedef struct { uint32_t cputype, cpusubtype, align; uint32_t off32, size32; uint64_t off64, size64; NSUInteger keep; } TCFS;
+    TCFS *slices = calloc(nfat, sizeof(TCFS));
+    NSMutableArray<NSMutableData *> *keep = [NSMutableArray arrayWithCapacity:nfat];
+    for (uint32_t i = 0; i < nfat; ++i) {
+        const uint8_t *e = b + 8 + (size_t)i * entrySize;
+        slices[i].cputype = TCReadBE32(e);
+        slices[i].cpusubtype = TCReadBE32(e + 4);
+        if (is64) {
+            slices[i].off64 = TCReadBE64(e + 8);
+            slices[i].size64 = TCReadBE64(e + 16);
+            slices[i].align = TCReadBE32(e + 24);
+        } else {
+            slices[i].off32 = TCReadBE32(e + 8);
+            slices[i].size32 = TCReadBE32(e + 12);
+            slices[i].align = TCReadBE32(e + 16);
+        }
+        uint64_t off = is64 ? slices[i].off64 : slices[i].off32;
+        uint64_t sz = is64 ? slices[i].size64 : slices[i].size32;
+        if (off + sz > mach.length) {
+            free(slices);
+            if (error) *error = TCTrustError(58, @"fat slice out of bounds");
+            return NO;
+        }
+        NSMutableData *slice = [[NSMutableData alloc] initWithBytes:(const uint8_t *)mach.bytes + off
+                                                             length:(NSUInteger)sz];
+        if (slices[i].cputype == CPU_TYPE_ARM64) {
+            if (!TCRewriteThinDependencies(slice, relativeDylibPath, rootPath, error)) {
+                free(slices);
+                return NO;
+            }
+        }
+        slices[i].keep = keep.count;
+        [keep addObject:slice];
+    }
+    uint64_t cursor = tableEnd;
+    for (uint32_t i = 0; i < nfat; ++i) {
+        NSMutableData *slice = keep[slices[i].keep];
+        uint64_t align = 1ULL << MIN(slices[i].align, 20u);
+        if (!align) align = 0x4000;
+        cursor = TCPageAlign(cursor, align);
+        if (is64) { slices[i].off64 = cursor; slices[i].size64 = slice.length; }
+        else { slices[i].off32 = (uint32_t)cursor; slices[i].size32 = (uint32_t)slice.length; }
+        cursor += slice.length;
+    }
+    NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)cursor];
+    uint8_t *o = out.mutableBytes;
+    memset(o, 0, (size_t)cursor);
+    o[0] = 0xca; o[1] = 0xfe; o[2] = 0xba; o[3] = is64 ? 0xbf : 0xbe;
+    TCWriteBE32(o + 4, nfat);
+    for (uint32_t i = 0; i < nfat; ++i) {
+        uint8_t *e = o + 8 + (size_t)i * entrySize;
+        TCWriteBE32(e, slices[i].cputype);
+        TCWriteBE32(e + 4, slices[i].cpusubtype);
+        NSMutableData *slice = keep[slices[i].keep];
+        if (is64) {
+            TCWriteBE64(e + 8, slices[i].off64);
+            TCWriteBE64(e + 16, slices[i].size64);
+            TCWriteBE32(e + 24, slices[i].align);
+        } else {
+            TCWriteBE32(e + 8, slices[i].off32);
+            TCWriteBE32(e + 12, slices[i].size32);
+            TCWriteBE32(e + 16, slices[i].align);
+        }
+        memcpy(o + (is64 ? slices[i].off64 : slices[i].off32), slice.bytes, slice.length);
+    }
+    free(slices);
+    [mach setData:out];
+    return YES;
+}
+
+BOOL TCTrustRewriteDependencies(NSString *path,
+                                NSString *relativeInstallPath,
+                                NSString *rootPath,
+                                NSError **error) {
+    if (!path.length || !relativeInstallPath.length || !rootPath.length) {
+        if (error) *error = TCTrustError(59, @"invalid dependency rewrite arguments");
+        return NO;
+    }
+    NSMutableData *mach = [NSMutableData dataWithContentsOfFile:path options:0 error:error];
+    if (!mach) return NO;
+    BOOL ok = TCIsFatData(mach)
+        ? TCRewriteFatDependencies(mach, relativeInstallPath, rootPath, error)
+        : TCRewriteThinDependencies(mach, relativeInstallPath, rootPath, error);
+    if (!ok) return NO;
+    if (![mach writeToFile:path options:NSDataWritingAtomic error:error]) return NO;
+    return YES;
+}
+
 BOOL TCTrustConvertDylib(NSString *path, NSError **error) {
     struct stat st = {0};
     if (stat(path.fileSystemRepresentation, &st) != 0) {

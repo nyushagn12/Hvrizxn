@@ -66,8 +66,8 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
         [root stringByAppendingPathComponent:@"Config/tweaks.plist"]];
     NSString *safePath = [root stringByAppendingPathComponent:@"Config/safe-mode.plist"];
     NSDictionary *safe = [NSDictionary dictionaryWithContentsOfFile:safePath];
-    if ([safe[@"*"] boolValue]) return nil;
     NSString *processName = executable.lastPathComponent;
+    if ([safe[@"*"] boolValue] || [safe[processName] boolValue]) return nil;
     NSString *bundleID = TCBundleIDForExecutable(executable);
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     [list addObject:[root stringByAppendingPathComponent:@"Shims/TweakCorePathShim.dylib"]];
@@ -127,8 +127,9 @@ static int tc_posix_spawn(pid_t *pid, const char *path,
 
     NSMutableArray<NSString *> *envList = [NSMutableArray array];
     NSString *existingInsert = nil;
-    if (envp) {
-        for (char **p = envp; *p; ++p) {
+    char **sourceEnv = envp ? envp : environ;
+    if (sourceEnv) {
+        for (char **p = sourceEnv; *p; ++p) {
             NSString *item = [NSString stringWithUTF8String:*p] ?: @"";
             if ([item hasPrefix:@"DYLD_INSERT_LIBRARIES="]) {
                 existingInsert = [item substringFromIndex:22];

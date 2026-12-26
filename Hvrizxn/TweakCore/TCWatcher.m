@@ -343,6 +343,18 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             error.localizedDescription ?: @"inject failed"];
         return @"OK injected";
     }
+    if ([trimmed isEqualToString:@"INJECTALL"]) {
+        NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
+        NSUInteger okCount = 0;
+        for (TCProcessInfo *proc in procs) {
+            if (proc.pid <= 1) continue;
+            if ([TCInjector.shared injectRegisteredTweaksIntoPID:proc.pid
+                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                error:nil]) okCount++;
+        }
+        return [NSString stringWithFormat:@"OK injected=%lu/%lu",
+            (unsigned long)okCount, (unsigned long)procs.count];
+    }
     if ([trimmed hasPrefix:@"SAFEMODE "]) {
         NSString *arg = [[trimmed substringFromIndex:9]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
@@ -379,7 +391,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
 
 static void TCWatcherHandleClient(int client) {
     @autoreleasepool {
-        struct timeval tv = {.tv_sec = 45, .tv_usec = 0};
+        struct timeval tv = {.tv_sec = 180, .tv_usec = 0};
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int nosig = 1;

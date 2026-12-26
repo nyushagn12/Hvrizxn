@@ -2,257 +2,846 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 extension TCDebPackage: Identifiable {
-    public var id: String { packageID + "@" + version }
+    public var id: String { packageID + "@" + version + "@" + repoURL }
+}
+
+enum SileoTab: String, CaseIterable {
+    case sources
+    case packages
+    case queue
+    case settings
+
+    var title: String {
+        switch self {
+        case .sources: return "Sources"
+        case .packages: return "Packages"
+        case .queue: return "Queue"
+        case .settings: return "Settings"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .sources: return "square.grid.2x2.fill"
+        case .packages: return "shippingbox.fill"
+        case .queue: return "arrow.down.circle.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
 }
 
 struct PackageManagerView: View {
     @EnvironmentObject var model: AppModel
-    @State private var selectedTab = 0
-    @State private var query = ""
-    @State private var didLoad = false
-    @State private var showImporter = false
-
-    var filteredPackages: [TCDebPackage] {
-        guard !query.isEmpty else { return model.packages }
-        return model.packages.filter {
-            $0.name.localizedCaseInsensitiveContains(query) ||
-            $0.packageID.localizedCaseInsensitiveContains(query) ||
-            $0.packageDescription.localizedCaseInsensitiveContains(query)
-        }
-    }
+    @State private var tab: SileoTab = .sources
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            NavigationStack {
-                List {
-                    if model.packages.isEmpty && model.isLoadingRepos {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text("Loading repositories…").foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 8)
-                    } else if filteredPackages.isEmpty {
-                        ContentUnavailableView(
-                            "No Packages",
-                            systemImage: "shippingbox",
-                            description: Text("Refresh sources or share a .deb file into Hvrizxn.")
-                        )
-                    } else {
-                        ForEach(filteredPackages) { pkg in
-                            Button {
-                                model.selectedPackage = pkg
-                            } label: {
-                                PackageRow(pkg: pkg)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-                .navigationTitle("Packages")
-                .searchable(text: $query, prompt: "Search tweaks")
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            model.refreshRepositories()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Respring") { model.respring() }
-                            .font(.footnote.weight(.semibold))
-                    }
+        ZStack(alignment: .bottom) {
+            SileoBackground()
+            Group {
+                switch tab {
+                case .sources:
+                    SileoSourcesTab(tab: $tab)
+                case .packages:
+                    SileoPackagesTab()
+                case .queue:
+                    SileoQueueTab()
+                case .settings:
+                    SileoSettingsTab()
                 }
             }
-            .tabItem { Label("Packages", systemImage: "square.grid.2x2.fill") }
-            .tag(0)
-
-            NavigationStack {
-                List {
-                    Section("Preinstalled Sources") {
-                        ForEach(model.repos) { repo in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(repo.name).font(.headline)
-                                Text(repo.subtitle).font(.caption).foregroundStyle(.secondary)
-                                Text(repo.url).font(.caption2.monospaced()).foregroundStyle(.blue.opacity(0.85))
-                            }
-                            .padding(.vertical, 3)
-                        }
-                    }
-                    Section("TweakCore") {
-                        LabeledContent("Root", value: TCVirtualFS.shared().rootPath)
-                        LabeledContent("Rootless prefix", value: "/var/jb → rootfs/var/jb")
-                        LabeledContent("Bulk session", value: TCKernel.shared().isReady ? "live" : "not running")
-                    }
-                }
-                .navigationTitle("Sources")
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Refresh") { model.refreshRepositories() }
-                    }
-                }
-            }
-            .tabItem { Label("Sources", systemImage: "globe") }
-            .tag(1)
-
-            NavigationStack {
-                List {
-                    if model.installed.isEmpty {
-                        ContentUnavailableView("Nothing Installed",
-                            systemImage: "tray",
-                            description: Text("Packages you install appear here."))
-                    } else {
-                        ForEach(model.installed) { pkg in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(pkg.name).font(.headline)
-                                    Spacer()
-                                    Text(pkg.version).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                }
-                                Text(pkg.packageID).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                if !pkg.tweakPaths.isEmpty {
-                                    Text("\(pkg.tweakPaths.count) injected dylib(s)")
-                                        .font(.caption2).foregroundStyle(.blue.opacity(0.85))
-                                }
-                            }
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    model.uninstall(pkg)
-                                } label: {
-                                    Label("Uninstall", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-                .navigationTitle("Installed")
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Respring") { model.respring() }
-                            .font(.footnote.weight(.semibold))
-                    }
-                }
-            }
-            .tabItem { Label("Installed", systemImage: "checkmark.circle.fill") }
-            .tag(2)
-
-            NavigationStack {
-                List {
-                    Section("Trust Converter") {
-                        Text("Converts a .dylib into a real ad-hoc signed arm64/arm64e Mach-O: rebuilds the LC_CODE_SIGNATURE superblob and SHA-256 CodeDirectory. This does not patch SPTM; it only makes the library structurally signed.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            showImporter = true
-                        } label: {
-                            Label("Choose .dylib to convert", systemImage: "signature")
-                        }
-                        Text(model.toolStatus)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Section("Translate & Simulate") {
-                        Text("Share a .deb into Hvrizxn or install from Packages. The translator supports ar/deb with tar, gzip, xz, zstd, bzip2, lz4, lzma payloads, transactional staging, rollback, path translation, Mach-O signing, preference bundles and RemoteCall JS import.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .navigationTitle("Tools")
-                .fileImporter(isPresented: $showImporter,
-                              allowedContentTypes: [.data],
-                              allowsMultipleSelection: false) { result in
-                    if case .success(let urls) = result, let url = urls.first {
-                        model.convertDylib(url)
-                    }
-                }
-            }
-            .tabItem { Label("Tools", systemImage: "wrench.and.screwdriver.fill") }
-            .tag(3)
+            .environmentObject(model)
+            .safeAreaInset(edge: .bottom) { Color.clear.frame(height: 74) }
+            SileoBottomBar(tab: $tab, queueCount: model.queue.count)
         }
-        .tint(Color(red: 0.53, green: 0.36, blue: 1.0))
+        .preferredColorScheme(.dark)
         .sheet(item: $model.selectedPackage) { pkg in
             DebDetailView(package: pkg)
                 .environmentObject(model)
         }
         .onAppear {
             model.refreshInstalled()
-            if !model.packages.isEmpty || didLoad { return }
-            didLoad = true
-            model.refreshRepositories()
-        }
-    }
-}
-
-struct PackageRow: View {
-    let pkg: TCDebPackage
-    var body: some View {
-        HStack(spacing: 12) {
-            PackageIcon(pkg: pkg, size: 44, corner: 12, font: 18)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(pkg.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                    Spacer()
-                    Text(pkg.version).font(.caption2.monospaced()).foregroundStyle(.secondary)
-                }
-                Text(pkg.packageDescription.isEmpty ? pkg.packageID : pkg.packageDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                Text(pkg.repoName.isEmpty ? "Local .deb" : pkg.repoName)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.blue.opacity(0.85))
+            if model.packages.isEmpty && !model.isLoadingRepos {
+                model.refreshRepositories()
             }
         }
-        .padding(.vertical, 4)
     }
 }
 
+// MARK: - Bottom bar
 
-struct PackageIcon: View {
-    let pkg: TCDebPackage
-    var size: CGFloat = 44
-    var corner: CGFloat = 12
-    var font: CGFloat = 18
-
-    var symbolName: String {
-        if !pkg.iconSymbol.isEmpty { return pkg.iconSymbol }
-        let hay = (pkg.name + " " + pkg.packageID + " " + pkg.section).lowercased()
-        if hay.contains("anim") { return "hare.fill" }
-        if hay.contains("fly") { return "airplane" }
-        if hay.contains("label") { return "tag.slash.fill" }
-        if hay.contains("dot") || hay.contains("badge") { return "circle.dashed" }
-        if hay.contains("pill") || hay.contains("status") { return "capsule.fill" }
-        return "puzzlepiece.extension.fill"
-    }
+struct SileoBottomBar: View {
+    @Binding var tab: SileoTab
+    let queueCount: Int
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
-                .fill(LinearGradient(colors: [
-                    Color(red: 0.48, green: 0.30, blue: 1.0).opacity(0.92),
-                    Color(red: 0.20, green: 0.68, blue: 1.0).opacity(0.92)
-                ], startPoint: .topLeading, endPoint: .bottomTrailing))
-            if !pkg.iconURL.isEmpty, let url = URL(string: pkg.iconURL) {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    case .failure(_):
-                        Image(systemName: symbolName).font(.system(size: font, weight: .semibold)).foregroundStyle(.white)
-                    case .empty:
-                        ProgressView().tint(.white).scaleEffect(0.7)
-                    @unknown default:
-                        EmptyView()
+        HStack(spacing: 0) {
+            ForEach(SileoTab.allCases, id: \.self) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { tab = item }
+                } label: {
+                    VStack(spacing: 3) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: 19, weight: .semibold))
+                                .frame(width: 30, height: 23)
+                            if item == .queue && queueCount > 0 {
+                                Text("\(queueCount)")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1.5)
+                                    .background(SileoTheme.red)
+                                    .clipShape(Capsule())
+                                    .offset(x: 8, y: -4)
+                            }
+                        }
+                        Text(item.title)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(tab == item ? SileoTheme.accent : SileoTheme.tertiaryText)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(SileoTheme.card.opacity(0.82), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous)
+            .stroke(SileoTheme.stroke, lineWidth: 1))
+        .padding(.horizontal, 18)
+        .padding(.bottom, 6)
+    }
+}
+
+// MARK: - Sources
+
+struct SileoSourcesTab: View {
+    @EnvironmentObject var model: AppModel
+    @State private var showAddSource = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(LinearGradient(colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                                .frame(width: 46, height: 46)
+                            Image(systemName: "bolt.shield.fill")
+                                .font(.system(size: 21, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Hvrizxn")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundStyle(.white)
+                            Text(model.isExploited ? "Kernel access active · Terminus KRW" : "Kernel access not running")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(model.isExploited ? SileoTheme.green : SileoTheme.secondaryText)
+                        }
+                        Spacer()
+                        Circle()
+                            .fill(model.isExploited ? SileoTheme.green : Color.gray)
+                            .frame(width: 8, height: 8)
+                    }
+                    .sileoCard(padding: 14, radius: 18)
+
+                    SileoSectionTitle(title: "Repositories",
+                                      trailing: "\(model.repos.count) sources")
+                        .padding(.top, 4)
+
+                    if model.repos.isEmpty {
+                        SileoEmptyState(icon: "globe",
+                                        title: "No Sources",
+                                        message: "Add a repository URL to browse packages.")
+                            .sileoCard()
+                    } else {
+                        ForEach(model.repos) { repo in
+                            NavigationLink {
+                                SourceDetailView(repo: repo)
+                            } label: {
+                                SourceCard(repo: repo,
+                                           count: model.repoPackageCounts[repo.url])
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                if repo.url != AppModel.defaultRepos.first?.url {
+                                    Button(role: .destructive) {
+                                        model.removeSource(repo)
+                                    } label: {
+                                        Label("Remove Source", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let error = model.lastError, !error.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(SileoTheme.red)
+                            Text(error)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(SileoTheme.red.opacity(0.9))
+                                .textSelection(.enabled)
+                        }
+                        .sileoCard(padding: 13)
                     }
                 }
-            } else {
-                Image(systemName: symbolName)
-                    .font(.system(size: font, weight: .semibold))
-                    .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+            }
+            .background(Color.clear)
+            .navigationTitle("Sources")
+            .toolbarBackground(Color.clear, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        model.refreshRepositories()
+                    } label: {
+                        if model.isLoadingRepos {
+                            ProgressView().tint(SileoTheme.accent).scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .foregroundStyle(SileoTheme.accent)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showAddSource = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .foregroundStyle(SileoTheme.accent)
+                }
+            }
+            .sheet(isPresented: $showAddSource) {
+                AddSourceView()
+                    .environmentObject(model)
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+    }
+}
+
+struct SourceCard: View {
+    let repo: RepoSource
+    let count: Int?
+
+    var body: some View {
+        HStack(spacing: 13) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(LinearGradient(colors: repo.name.lowercased().contains("hvrizxn")
+                        ? [SileoTheme.accent, SileoTheme.accentBlue]
+                        : [Color(red: 0.30, green: 0.32, blue: 0.62),
+                           Color(red: 0.16, green: 0.22, blue: 0.45)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 50, height: 50)
+                Image(systemName: repo.name.lowercased().contains("hvrizxn") ? "sparkles" : "globe")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(repo.name)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(repo.subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SileoTheme.secondaryText)
+                    .lineLimit(1)
+                Text(repo.url)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(SileoTheme.accent.opacity(0.82))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 6) {
+                if let count = count {
+                    Text("\(count)")
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text(count == 1 ? "pkg" : "pkgs")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(SileoTheme.tertiaryText)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(SileoTheme.tertiaryText)
+            }
+        }
+        .sileoCard(padding: 14, radius: 18)
+    }
+}
+
+struct SourceDetailView: View {
+    @EnvironmentObject var model: AppModel
+    let repo: RepoSource
+
+    var filtered: [TCDebPackage] {
+        model.packages.filter { $0.repoURL == repo.url }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 11) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(LinearGradient(colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 52, height: 52)
+                        Image(systemName: "globe")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(repo.name).font(.system(size: 18, weight: .bold)).foregroundStyle(.white)
+                        Text(repo.subtitle).font(.system(size: 12)).foregroundStyle(SileoTheme.secondaryText)
+                        Text(repo.url).font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(SileoTheme.accent.opacity(0.82)).lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .sileoCard(padding: 14, radius: 18)
+                .padding(.bottom, 4)
+
+                if filtered.isEmpty {
+                    if model.isLoadingRepos {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(SileoTheme.accent)
+                            Text("Loading packages…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(SileoTheme.secondaryText)
+                        }
+                        .sileoCard()
+                    } else {
+                        SileoEmptyState(icon: "shippingbox",
+                                        title: "No Packages",
+                                        message: "This source returned no packages.")
+                            .sileoCard()
+                    }
+                } else {
+                    SileoSectionTitle(title: "Packages", trailing: "\(filtered.count) available")
+                    ForEach(filtered) { pkg in
+                        NavigationLink {
+                            PackageDetailView(package: pkg)
+                        } label: {
+                            PackageRow(pkg: pkg, installed: model.isInstalled(pkg))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 14)
+        }
+        .navigationTitle(repo.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    model.refreshRepositories()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .foregroundStyle(SileoTheme.accent)
+            }
+        }
+    }
+}
+
+struct AddSourceView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var url = ""
+    @State private var subtitle = ""
+    @State private var errorText: String?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                SileoBackground()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Source Name").font(.caption.weight(.semibold)).foregroundStyle(SileoTheme.secondaryText)
+                            TextField("e.g. Havoc", text: $name)
+                                .textInputAutocapitalization(.words)
+                                .autocorrectionDisabled()
+                                .padding(13)
+                                .background(SileoTheme.cardRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.white)
+                            Text("Repository URL").font(.caption.weight(.semibold)).foregroundStyle(SileoTheme.secondaryText)
+                            TextField("https://example.com/", text: $url)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(13)
+                                .background(SileoTheme.cardRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.white)
+                            Text("Subtitle").font(.caption.weight(.semibold)).foregroundStyle(SileoTheme.secondaryText)
+                            TextField("Optional description", text: $subtitle)
+                                .padding(13)
+                                .background(SileoTheme.cardRaised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .foregroundStyle(.white)
+                        }
+                        .sileoCard(padding: 14, radius: 18)
+
+                        if let errorText = errorText {
+                            Text(errorText)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(SileoTheme.red)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        Button {
+                            if model.addSource(name: name, url: url, subtitle: subtitle) {
+                                dismiss()
+                            } else {
+                                errorText = model.lastError
+                            }
+                        } label: {
+                            Text("Add Source")
+                                .font(.system(size: 16, weight: .bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(LinearGradient(colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                                                           startPoint: .leading, endPoint: .trailing))
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Add Source")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                        .foregroundStyle(SileoTheme.accent)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Packages
+
+struct SileoPackagesTab: View {
+    @EnvironmentObject var model: AppModel
+    @State private var query = ""
+    @State private var installedOnly = false
+
+    var filtered: [TCDebPackage] {
+        model.packages.filter { pkg in
+            if installedOnly && !model.isInstalled(pkg) { return false }
+            if query.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+            return pkg.name.localizedCaseInsensitiveContains(query) ||
+                pkg.packageID.localizedCaseInsensitiveContains(query) ||
+                pkg.packageDescription.localizedCaseInsensitiveContains(query) ||
+                pkg.repoName.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 11) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(SileoTheme.tertiaryText)
+                        TextField("Search packages", text: $query)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .foregroundStyle(.white)
+                        if !query.isEmpty {
+                            Button {
+                                query = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(SileoTheme.tertiaryText)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 11)
+                    .background(SileoTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(SileoTheme.stroke, lineWidth: 1))
+
+                    HStack(spacing: 8) {
+                        filterChip("All Packages", active: !installedOnly) { installedOnly = false }
+                        filterChip("Installed", active: installedOnly) { installedOnly = true }
+                        Spacer()
+                        if model.isLoadingRepos {
+                            ProgressView().tint(SileoTheme.accent).scaleEffect(0.8)
+                        }
+                    }
+
+                    if filtered.isEmpty {
+                        if model.isLoadingRepos && model.packages.isEmpty {
+                            VStack(spacing: 12) {
+                                ProgressView().tint(SileoTheme.accent)
+                                Text("Loading repositories…")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(SileoTheme.secondaryText)
+                            }
+                            .sileoCard(padding: 26)
+                        } else {
+                            SileoEmptyState(icon: "shippingbox",
+                                            title: installedOnly ? "Nothing Installed" : "No Packages",
+                                            message: installedOnly
+                                                ? "Packages you install appear here."
+                                                : "Refresh sources or share a .deb file into Hvrizxn.")
+                                .sileoCard()
+                        }
+                    } else {
+                        SileoSectionTitle(title: installedOnly ? "Installed" : "All Packages",
+                                          trailing: "\(filtered.count) results")
+                            .padding(.top, 4)
+                        ForEach(filtered) { pkg in
+                            NavigationLink {
+                                PackageDetailView(package: pkg)
+                            } label: {
+                                PackageRow(pkg: pkg, installed: model.isInstalled(pkg))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+            }
+            .navigationTitle("Packages")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        model.refreshRepositories()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .foregroundStyle(SileoTheme.accent)
+                }
+            }
+        }
+    }
+
+    private func filterChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 7)
+                .background(active ? SileoTheme.accent.opacity(0.26) : SileoTheme.card)
+                .foregroundStyle(active ? SileoTheme.accent : SileoTheme.secondaryText)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(active ? SileoTheme.accent.opacity(0.45) : SileoTheme.stroke, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Queue
+
+struct SileoQueueTab: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 11) {
+                    if model.queue.isEmpty {
+                        SileoEmptyState(icon: "arrow.down.circle",
+                                        title: "Queue is Empty",
+                                        message: "Packages you choose to install, upgrade or remove are staged here before confirmation.")
+                            .sileoCard()
+                    } else {
+                        HStack {
+                            SileoSectionTitle(title: "Queued Operations", trailing: "\(model.queue.count) item(s)")
+                            Spacer()
+                            if !model.isProcessingQueue {
+                                Button("Clear") { model.clearQueue() }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(SileoTheme.red)
+                            }
+                        }
+                        ForEach(model.queue) { entry in
+                            QueueRow(entry: entry) { model.removeQueueEntry(entry.id) }
+                        }
+                        if !model.queueStatus.isEmpty {
+                            HStack(spacing: 9) {
+                                if model.isProcessingQueue {
+                                    ProgressView().tint(SileoTheme.accent).scaleEffect(0.85)
+                                }
+                                Text(model.queueStatus)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(SileoTheme.secondaryText)
+                                Spacer()
+                            }
+                            .sileoCard(padding: 12)
+                        }
+                        if model.isProcessingQueue {
+                            ProgressView().tint(SileoTheme.accent).padding(.vertical, 4)
+                        } else {
+                            Button {
+                                model.confirmQueue()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "checkmark.circle.fill")
+                                    Text("Confirm")
+                                        .font(.system(size: 16, weight: .bold))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(LinearGradient(colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                                                           startPoint: .leading, endPoint: .trailing))
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 4)
+                        }
+                    }
+                    if let error = model.lastError, !error.isEmpty {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(SileoTheme.red)
+                            Text(error)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(SileoTheme.red.opacity(0.9))
+                                .textSelection(.enabled)
+                        }
+                        .sileoCard(padding: 12)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+            }
+            .navigationTitle("Queue")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Respring") { model.respring() }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(SileoTheme.accent)
+                }
+            }
+        }
+    }
+}
+
+struct QueueRow: View {
+    let entry: QueueEntry
+    let onRemove: () -> Void
+    var body: some View {
+        HStack(spacing: 13) {
+            PackageIcon(pkg: entry.package, size: 46, corner: 12, font: 19)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(entry.package.name)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                    SileoPill(text: entry.action.title.uppercased(),
+                              color: entry.action == .install ? SileoTheme.green : SileoTheme.red)
+                }
+                Text(entry.status)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(entry.failed ? SileoTheme.red : SileoTheme.secondaryText)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 19))
+                    .foregroundStyle(SileoTheme.tertiaryText)
+            }
+            .buttonStyle(.plain)
+        }
+        .sileoCard(padding: 12, radius: 16)
+    }
+}
+
+// MARK: - Settings / Tools
+
+struct SileoSettingsTab: View {
+    @EnvironmentObject var model: AppModel
+    @State private var showImporter = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    SileoSectionTitle(title: "TweakCore")
+                    VStack(spacing: 0) {
+                        SettingsRow(icon: "cpu", title: "Kernel",
+                                    value: model.isExploited ? "Terminus KRW ready" : "Not running",
+                                    tint: model.isExploited ? SileoTheme.green : SileoTheme.red)
+                        Divider().background(SileoTheme.stroke)
+                        SettingsRow(icon: "shippingbox", title: "Profile",
+                                    value: TCKernel.shared().profileIdentifier ?? "none")
+                        Divider().background(SileoTheme.stroke)
+                        SettingsRow(icon: "folder", title: "TweakCore Root",
+                                    value: TCVirtualFS.shared().rootPath)
+                        Divider().background(SileoTheme.stroke)
+                        SettingsRow(icon: "pin", title: "Kernel Slide",
+                                    value: String(format: "0x%llx", TCKernel.shared().kernelSlide))
+                        Divider().background(SileoTheme.stroke)
+                        SettingsRow(icon: "square.stack.3d.up", title: "Installed",
+                                    value: "\(model.installed.count) package(s)")
+                    }
+                    .sileoCard(padding: 4, radius: 18)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            model.respring()
+                        } label: {
+                            Label("Respring", systemImage: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(SileoTheme.cardRaised)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            model.refreshRepositories()
+                        } label: {
+                            Label("Refresh Sources", systemImage: "globe")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(SileoTheme.cardRaised)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    SileoSectionTitle(title: "Trust Converter")
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 11) {
+                        Text("Converts a .dylib into a real ad-hoc signed arm64/arm64e Mach-O and verifies the SHA-256 CodeDirectory. Does not patch SPTM.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SileoTheme.secondaryText)
+                        Button {
+                            showImporter = true
+                        } label: {
+                            Label("Choose .dylib", systemImage: "signature")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(SileoTheme.accent.opacity(0.20))
+                                .foregroundStyle(SileoTheme.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        Text(model.toolStatus)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(SileoTheme.secondaryText)
+                            .textSelection(.enabled)
+                    }
+                    .sileoCard(padding: 14)
+
+                    SileoSectionTitle(title: "Translation Simulator")
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("Dry-runs ar/tar/compression extraction, path translation, Mach-O dependency rewriting and code signing without changing live storage.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SileoTheme.secondaryText)
+                        if let sim = model.simulationText {
+                            Text(sim)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(SileoTheme.secondaryText)
+                                .textSelection(.enabled)
+                        } else {
+                            Text("Open a .deb package and tap Simulate Translation.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SileoTheme.tertiaryText)
+                        }
+                    }
+                    .sileoCard(padding: 14)
+
+                    SileoSectionTitle(title: "Logs")
+                        .padding(.top, 4)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if model.logLines.isEmpty {
+                                Text("No log entries yet.")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(SileoTheme.tertiaryText)
+                            } else {
+                                ForEach(Array(model.logLines.suffix(18).enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(SileoTheme.secondaryText)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .frame(maxHeight: 190)
+                    .background(SileoTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(SileoTheme.stroke, lineWidth: 1))
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+            }
+            .navigationTitle("Settings")
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.data],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    model.convertDylib(url)
+                }
+            }
+        }
+    }
+}
+
+struct SettingsRow: View {
+    let icon: String
+    let title: String
+    let value: String
+    var tint: Color = SileoTheme.accent
+
+    var body: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(tint.opacity(0.18))
+                    .frame(width: 29, height: 29)
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(SileoTheme.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
     }
 }

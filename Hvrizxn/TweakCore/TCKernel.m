@@ -6,6 +6,30 @@
 #import <sys/time.h>
 #import <unistd.h>
 #import <stdio.h>
+#import <pthread.h>
+#import <stdatomic.h>
+
+static pthread_mutex_t gTCKRWRecursiveLock;
+static pthread_once_t gTCKRWLockOnce = PTHREAD_ONCE_INIT;
+static void TCKRWLockInit(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&gTCKRWRecursiveLock, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+void TCKRWLock(void) {
+    pthread_once(&gTCKRWLockOnce, TCKRWLockInit);
+    pthread_mutex_lock(&gTCKRWRecursiveLock);
+}
+void TCKRWUnlock(void) {
+    pthread_once(&gTCKRWLockOnce, TCKRWLockInit);
+    pthread_mutex_unlock(&gTCKRWRecursiveLock);
+}
+
+@interface TCKernel ()
+- (BOOL)lockedStart:(NSError **)error;
+@end
 
 @implementation TCKernel {
     BOOL _bulkOpen;
@@ -67,6 +91,13 @@
 }
 
 - (BOOL)start:(NSError **)error {
+    TCKRWLock();
+    BOOL result = [self lockedStart:error];
+    TCKRWUnlock();
+    return result;
+}
+
+- (BOOL)lockedStart:(NSError **)error {
     if (self.ready) return YES;
     [TCVirtualFS.shared prepareDirectories:nil];
     NSString *machine = [self sysctlString:"hw.machine"];
@@ -137,6 +168,7 @@
 }
 
 - (void)stop {
+    TCKRWLock();
     if (_bulkOpen) {
         krw_kread_bulk_session_end();
         _bulkOpen = NO;
@@ -147,11 +179,40 @@
         [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:@"Runtime/kernel.state"]
         error:nil];
     _ready = NO;
+    TCKRWUnlock();
+}
+
+- (BOOL)bulkSessionOpen { return _bulkOpen; }
+
+- (void)prepareDuoSession {
+    TCKRWLock();
+    if (_bulkOpen) {
+        (void)krw_kread_bulk_session_end();
+        _bulkOpen = NO;
+    }
+    [self emit:@"[TweakCore] outer bulk session closed for Duo worker"];
+}
+
+- (void)restoreBulkSessionAfterDuo {
+    if (self.ready && !_bulkOpen) {
+        int begin = krw_kread_bulk_session_begin();
+        if (begin == KRWStatusOK) {
+            _bulkOpen = YES;
+        } else {
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] bulk session restore failed: %@",
+                krw_last_error() ?: @"unknown"]];
+        }
+    }
+    TCKRWUnlock();
 }
 
 - (BOOL)readAddress:(uint64_t)address buffer:(void *)buffer size:(size_t)size {
     if (!self.ready || !buffer || size == 0) return NO;
-    return krw_kreadbuf(address, buffer, size) == KRWStatusOK;
+    TCKRWLock();
+    int status = krw_kreadbuf(address, buffer, size);
+    TCKRWUnlock();
+    return status == KRWStatusOK;
 }
 
 - (BOOL)read64:(uint64_t)address value:(uint64_t *)value {
@@ -173,22 +234,35 @@
 
 - (BOOL)write64:(uint64_t)address value:(uint64_t)value observed:(BOOL)observed {
     if (!self.ready) return NO;
+    TCKRWLock();
     int status = observed ? krw_kwrite64_observed(address, value)
                           : krw_kwrite64_exact(address, value);
+    TCKRWUnlock();
     return status == KRWStatusOK;
 }
 
 - (BOOL)writeBuffer:(uint64_t)address input:(const void *)input size:(size_t)size {
     if (!self.ready || !input || size == 0) return NO;
-    return krw_kwritebuf(address, input, size) == KRWStatusOK;
+    TCKRWLock();
+    int status = krw_kwritebuf(address, input, size);
+    TCKRWUnlock();
+    return status == KRWStatusOK;
 }
 
 - (BOOL)zero64:(uint64_t)address {
-    return self.ready && krw_kzero64(address) == KRWStatusOK;
+    if (!self.ready) return NO;
+    TCKRWLock();
+    int status = krw_kzero64(address);
+    TCKRWUnlock();
+    return status == KRWStatusOK;
 }
 
 - (BOOL)kmax64:(uint64_t)address value:(uint64_t)value {
-    return self.ready && krw_kmax64(address, value) == KRWStatusOK;
+    if (!self.ready) return NO;
+    TCKRWLock();
+    int status = krw_kmax64(address, value);
+    TCKRWUnlock();
+    return status == KRWStatusOK;
 }
 
 @end

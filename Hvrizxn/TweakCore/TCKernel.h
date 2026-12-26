@@ -11,7 +11,7 @@ typedef void (^TCLogBlock)(NSString *line);
 @property (atomic, readonly, getter=isReady) BOOL ready;
 @property (atomic, readonly) uint64_t kernelSlide;
 @property (atomic, readonly) uint64_t kernelBase;
-@property (atomic, readonly, copy) NSString *profileIdentifier;
+@property (atomic, readonly, copy, nullable) NSString *profileIdentifier;
 @property (atomic, copy, nullable) TCLogBlock logger;
 @property (nonatomic, readonly, copy) NSString *markerPath;
 
@@ -28,6 +28,13 @@ typedef void (^TCLogBlock)(NSString *line);
 - (BOOL)zero64:(uint64_t)address;
 - (BOOL)kmax64:(uint64_t)address value:(uint64_t)value;
 - (void)clearStaleMarkerIfNeeded;
+/// Close the outer bulk-read window while a Duo worker owns Terminus.
+- (void)prepareDuoSession;
+- (void)restoreBulkSessionAfterDuo;
+@property (atomic, readonly) BOOL bulkSessionOpen;
 @end
+
+FOUNDATION_EXPORT void TCKRWLock(void);
+FOUNDATION_EXPORT void TCKRWUnlock(void);
 
 NS_ASSUME_NONNULL_END

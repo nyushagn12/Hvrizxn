@@ -39,17 +39,21 @@ static NSMutableArray<NSDictionary *> *TCLoadPrefEntries(void) {
             NSDictionary *dict = TCReadPrefEntry([dir stringByAppendingPathComponent:name]);
             if (!dict) continue;
             [seen addObject:name];
-            [entries addObject:dict];
+            NSMutableDictionary *copy = [dict mutableCopy];
+            copy[@"_plistBasename"] = name.stringByDeletingPathExtension;
+            copy[@"_plistDir"] = dir;
+            [entries addObject:copy];
         }
     }
     return entries;
 }
 
-static Class TCControllerClassForEntry(NSDictionary *entry) {
+static NSBundle *TCBundleForEntry(NSDictionary *entry) {
     NSString *root = TCPrefsRootPath();
     NSString *bundleName = [entry[@"bundle"] isKindOfClass:NSString.class]
         ? entry[@"bundle"] : nil;
-    if (!bundleName.length) return Nil;
+    if (!bundleName.length)
+        bundleName = [entry[@"_plistBasename"] stringByAppendingString:@".bundle"];
     NSString *bundlePath = nil;
     if ([bundleName hasPrefix:@"/"]) {
         NSString *rest = bundleName;
@@ -58,17 +62,29 @@ static Class TCControllerClassForEntry(NSDictionary *entry) {
             rest = [rest substringFromIndex:@"var/jb/".length];
         bundlePath = [root stringByAppendingPathComponent:
             [@"rootfs/var/jb/" stringByAppendingString:rest]];
+    } else if ([bundleName containsString:@"/"]) {
+        bundlePath = [root stringByAppendingPathComponent:
+            [@"rootfs/var/jb/Library/PreferenceBundles/" stringByAppendingString:bundleName]];
     } else {
         bundlePath = [root stringByAppendingPathComponent:
             [@"rootfs/var/jb/Library/PreferenceBundles/" stringByAppendingString:bundleName]];
     }
     NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
-    if (!bundle) return Nil;
+    if (!bundle) return nil;
     if (!bundle.loaded) [bundle load];
-    NSString *className = [entry[@"controller"] isKindOfClass:NSString.class]
-        ? entry[@"controller"] : nil;
+    return bundle;
+}
+
+static Class TCControllerClassForItem(NSDictionary *entry, NSDictionary *item) {
+    NSBundle *bundle = TCBundleForEntry(entry);
+    NSString *className = nil;
+    if ([item[@"detail"] isKindOfClass:NSString.class]) className = item[@"detail"];
+    if (!className.length && [entry[@"controller"] isKindOfClass:NSString.class])
+        className = entry[@"controller"];
+    if (!className.length && [item[@"controller"] isKindOfClass:NSString.class])
+        className = item[@"controller"];
     Class cls = className.length ? NSClassFromString(className) : Nil;
-    if (!cls) cls = bundle.principalClass;
+    if (!cls && bundle) cls = bundle.principalClass;
     return cls;
 }
 
@@ -80,41 +96,61 @@ static NSArray *TCInjectedSpecifiers(id self, SEL _cmd) {
     Class pss = NSClassFromString(@"PSSpecifier");
     if (!pss) return base;
     NSMutableArray *out = [base mutableCopy] ?: [NSMutableArray array];
+    NSMutableSet<NSString *> *existing = [NSMutableSet set];
+    for (id spec in out) {
+        if ([spec respondsToSelector:@selector(name)]) {
+            NSString *nm = [spec performSelector:@selector(name)];
+            if ([nm isKindOfClass:NSString.class]) [existing addObject:nm];
+        }
+    }
     BOOL addedGroup = NO;
+    SEL factory = NSSelectorFromString(@"preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
+    Method fm = class_getClassMethod(pss, factory);
+    if (!fm) return base;
+    id (*specFn)(id, SEL, NSString *, id, SEL, SEL, Class, long, id) =
+        (void *)method_getImplementation(fm);
+    SEL setProp = NSSelectorFromString(@"setProperty:forKey:");
+    void (*setFn)(id, SEL, id, id) = (void *)class_getMethodImplementation(pss, setProp);
+
     for (NSDictionary *entry in TCLoadPrefEntries()) {
-        NSString *title = entry[@"title"];
-        BOOL exists = NO;
-        for (id spec in out) {
-            if ([spec respondsToSelector:@selector(name)]) {
-                NSString *nm = [spec performSelector:@selector(name)];
-                if ([nm isEqualToString:title]) { exists = YES; break; }
+        NSArray *items = [entry[@"items"] isKindOfClass:NSArray.class] ? entry[@"items"] : nil;
+        NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+        if (items.count) {
+            for (id item in items) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *d = (NSDictionary *)item;
+                NSString *cell = [d[@"cell"] isKindOfClass:NSString.class] ? d[@"cell"] : @"";
+                if ([cell isEqualToString:@"PSGroupCell"] ||
+                    [cell isEqualToString:@"PSStaticTextCell"] ||
+                    [cell isEqualToString:@"PSTitleValueCell"]) continue;
+                if (d[@"detail"] || d[@"controller"] || d[@"bundle"]) [rows addObject:d];
             }
         }
-        if (exists) continue;
-        Class detail = TCControllerClassForEntry(entry);
-        if (!detail) continue;
-        if (!addedGroup) {
-            Method gm = class_getClassMethod(pss, NSSelectorFromString(@"groupSpecifierWithName:"));
-            if (gm) {
-                id (*groupFn)(id, SEL, NSString *) = (void *)method_getImplementation(gm);
-                id group = groupFn(pss, NSSelectorFromString(@"groupSpecifierWithName:"), @"Hvrizxn");
-                if (group) [out addObject:group];
+        if (!rows.count) [rows addObject:@{}];
+        for (NSDictionary *row in rows) {
+            Class detail = TCControllerClassForItem(entry, row);
+            if (!detail) continue;
+            NSString *title = [row[@"label"] isKindOfClass:NSString.class]
+                ? row[@"label"] : nil;
+            if (!title.length && [row[@"title"] isKindOfClass:NSString.class])
+                title = row[@"title"];
+            if (!title.length) title = entry[@"title"];
+            if (!title.length || [existing containsObject:title]) continue;
+            if (!addedGroup) {
+                Method gm = class_getClassMethod(pss, NSSelectorFromString(@"groupSpecifierWithName:"));
+                if (gm) {
+                    id (*groupFn)(id, SEL, NSString *) = (void *)method_getImplementation(gm);
+                    id group = groupFn(pss, NSSelectorFromString(@"groupSpecifierWithName:"), @"Hvrizxn");
+                    if (group) [out addObject:group];
+                }
+                addedGroup = YES;
             }
-            addedGroup = YES;
-        }
-        SEL factory = NSSelectorFromString(@"preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
-        Method fm = class_getClassMethod(pss, factory);
-        if (!fm) break;
-        id (*specFn)(id, SEL, NSString *, id, SEL, SEL, Class, long, id) =
-            (void *)method_getImplementation(fm);
-        id spec = specFn(pss, factory, title, nil, NULL, NULL, detail, 1, nil);
-        if (spec) {
-            if ([spec respondsToSelector:@selector(setProperty:forKey:)]) {
-                SEL setProp = NSSelectorFromString(@"setProperty:forKey:");
-                void (*setFn)(id, SEL, id, id) = (void *)class_getMethodImplementation(pss, setProp);
+            id spec = specFn(pss, factory, title, nil, NULL, NULL, detail, 1, nil);
+            if (spec) {
                 if (setFn) setFn(spec, setProp, @YES, @"hvrizxnEntry");
+                [out addObject:spec];
+                [existing addObject:title];
             }
-            [out addObject:spec];
         }
     }
     return out;

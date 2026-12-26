@@ -1,11 +1,25 @@
 import Foundation
 import SwiftUI
 
-struct RepoSource: Identifiable, Hashable {
-    let id = UUID()
+struct RepoSource: Identifiable, Hashable, Codable {
+    var id: String { url }
     let name: String
     let url: String
     let subtitle: String
+}
+
+struct QueueEntry: Identifiable {
+    enum Action {
+        case install
+        case uninstall
+        var title: String { self == .install ? "Install" : "Uninstall" }
+        var symbol: String { self == .install ? "arrow.down.circle.fill" : "trash.fill" }
+    }
+    let id = UUID()
+    let package: TCDebPackage
+    let action: Action
+    var status: String = "Queued"
+    var failed: Bool = false
 }
 
 enum AppPhase {
@@ -30,10 +44,15 @@ final class AppModel: ObservableObject {
     @Published var isInstalling = false
     @Published var simulationText: String?
     @Published var toolStatus: String = "Pick a .dylib to convert into a real ad-hoc signed Mach-O."
+    @Published var queue: [QueueEntry] = []
+    @Published var isProcessingQueue = false
+    @Published var queueStatus = ""
+    @Published var repoPackageCounts: [String: Int] = [:]
 
     static let defaultRepos: [RepoSource] = [
-        RepoSource(name: "Hvrizxn", url: "https://raw.githubusercontent.com/nyushagn12/Hvrizxn-Repo/repo/",
-                   subtitle: "Official Hvrizxn tweaks: Anims, NoIconFlyIn, HideLabels, HideNewDots, StatusPill"),
+        RepoSource(name: "Hvrizxn",
+                   url: "https://raw.githubusercontent.com/nyushagn12/Hvrizxn-Repo/repo/",
+                   subtitle: "Official Hvrizxn tweaks"),
         RepoSource(name: "Havoc", url: "https://havoc.app/",
                    subtitle: "Rootless tweaks and themes"),
         RepoSource(name: "Chariz", url: "https://repo.chariz.com/",
@@ -44,8 +63,11 @@ final class AppModel: ObservableObject {
                    subtitle: "Procursus / rootless packages"),
     ]
 
+    private static let repoDefaultsKey = "com.hvrizxn.sources.v2"
+
     init() {
         _ = try? TCVirtualFS.shared().prepareDirectories()
+        loadSources()
         refreshInstalled()
         if let args = ProcessInfo.processInfo.environment["TWEAKCORE_SHARED_DEB"],
            !args.isEmpty {
@@ -57,14 +79,73 @@ final class AppModel: ObservableObject {
         TCKernel.shared().isReady
     }
 
+    var installedPackageIDs: Set<String> {
+        Set(installed.map(\.packageID))
+    }
+
+    func isInstalled(_ pkg: TCDebPackage) -> Bool {
+        installed.contains { $0.packageID == pkg.packageID }
+    }
+
     func appendLog(_ line: String) {
         let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         logLines.append(clean)
-        if logLines.count > 500 {
-            logLines.removeFirst(logLines.count - 500)
+        if logLines.count > 600 {
+            logLines.removeFirst(logLines.count - 600)
         }
     }
+
+    // MARK: - Sources
+
+    private func loadSources() {
+        if let data = UserDefaults.standard.data(forKey: Self.repoDefaultsKey),
+           let saved = try? JSONDecoder().decode([RepoSource].self, from: data),
+           !saved.isEmpty {
+            repos = saved
+        } else {
+            repos = Self.defaultRepos
+        }
+    }
+
+    private func saveSources() {
+        if let data = try? JSONEncoder().encode(repos) {
+            UserDefaults.standard.set(data, forKey: Self.repoDefaultsKey)
+        }
+    }
+
+    @discardableResult
+    func addSource(name: String, url: String, subtitle: String = "") -> Bool {
+        var normalized = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, let parsed = URL(string: normalized),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", parsed.host != nil else {
+            lastError = "Enter a valid http(s) source URL"
+            return false
+        }
+        if !normalized.hasSuffix("/") { normalized += "/" }
+        if repos.contains(where: { $0.url.lowercased() == normalized.lowercased() }) {
+            lastError = "That source is already added"
+            return false
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? (parsed.host ?? "Custom Source") : cleanName
+        let finalSubtitle = subtitle.isEmpty ? (parsed.host ?? "Custom repository") : subtitle
+        repos.append(RepoSource(name: finalName, url: normalized, subtitle: finalSubtitle))
+        saveSources()
+        lastError = nil
+        refreshRepositories()
+        return true
+    }
+
+    func removeSource(_ repo: RepoSource) {
+        repos.removeAll { $0.url == repo.url }
+        saveSources()
+        packages.removeAll { $0.repoURL == repo.url }
+        repoPackageCounts.removeValue(forKey: repo.url)
+    }
+
+    // MARK: - Exploit
 
     func runExploit() {
         guard !isExploiting else { return }
@@ -74,22 +155,19 @@ final class AppModel: ObservableObject {
         appendLog("Starting TweakCore watcher…")
         DispatchQueue.global(qos: .userInitiated).async {
             let watcher = TCWatcher.shared()
-            var watcherError: NSError?
             let started = watcher.tcEnsureRunning()
             if !started {
                 DispatchQueue.main.async {
                     self.isExploiting = false
-                    self.lastError = watcherError?.localizedDescription
-                        ?? "Watcher failed to start"
+                    self.lastError = "Watcher failed to start"
                     self.statusText = "Exploit failed"
-                    self.appendLog("Watcher error: \(self.lastError ?? "unknown")")
+                    self.appendLog("Watcher error: failed to start")
                 }
                 return
             }
             DispatchQueue.main.async {
                 self.appendLog("Watcher ready; starting Terminus KRW…")
             }
-            var exploitError: NSError?
             let response = watcher.tcSend("EXPLOIT")
             DispatchQueue.main.async {
                 if let response = response, response.hasPrefix("OK") {
@@ -98,8 +176,8 @@ final class AppModel: ObservableObject {
                     self.appendLog("[TweakCore] \(response)")
                     self.appendLog("TweakCore hooks and path shim installed into SpringBoard.")
                     self.showCongratulations = true
-                    self.refreshAll()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                    self.refreshInstalled()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
                         withAnimation(.easeInOut(duration: 0.35)) {
                             self.phase = .packages
                             self.showCongratulations = false
@@ -112,8 +190,7 @@ final class AppModel: ObservableObject {
                     }
                 } else {
                     self.isExploiting = false
-                    let message = response ?? exploitError?.localizedDescription
-                        ?? "Exploit failed"
+                    let message = response ?? "Exploit failed"
                     self.lastError = message.replacingOccurrences(of: "ERR ", with: "")
                     self.statusText = "Exploit failed"
                     self.appendLog(message)
@@ -135,32 +212,37 @@ final class AppModel: ObservableObject {
         isLoadingRepos = true
         let repoSnapshot = repos
         DispatchQueue.global(qos: .userInitiated).async {
-            var fetched: [TCDebPackage] = []
-            let semaphore = DispatchSemaphore(value: 0)
             let group = DispatchGroup()
             let lock = NSLock()
+            var fetched: [TCDebPackage] = []
+            var counts: [String: Int] = [:]
             for repo in repoSnapshot {
                 group.enter()
                 AppModel.fetchPackages(for: repo) { list in
                     lock.lock()
                     fetched.append(contentsOf: list)
+                    counts[repo.url] = list.count
                     lock.unlock()
                     group.leave()
                 }
             }
-            group.notify(queue: .global()) {
-                semaphore.signal()
-            }
-            _ = semaphore.wait(timeout: .now() + 30)
+            _ = group.wait(timeout: .now() + 35)
             lock.lock()
             let all = fetched
+            let finalCounts = counts
             lock.unlock()
-            let sorted = all.sorted {
+            var unique: [String: TCDebPackage] = [:]
+            for pkg in all {
+                let key = pkg.packageID.lowercased() + "@" + pkg.repoURL.lowercased()
+                if unique[key] == nil { unique[key] = pkg }
+            }
+            let sorted = unique.values.sorted {
                 ($0.name.lowercased(), $0.packageID) <
                 ($1.name.lowercased(), $1.packageID)
             }
             DispatchQueue.main.async {
-                if !sorted.isEmpty { self.packages = sorted }
+                self.packages = sorted
+                self.repoPackageCounts = finalCounts
                 self.isLoadingRepos = false
             }
         }
@@ -173,14 +255,15 @@ final class AppModel: ObservableObject {
         guard let base = URL(string: baseURLString) else {
             completion([]); return
         }
-        let candidates = ["Packages.gz", "Packages.xz", "Packages.bz2", "Packages"]
+        let candidates = ["Packages.gz", "Packages.xz", "Packages.zst",
+                          "Packages.bz2", "Packages.lz4", "Packages"]
         func attempt(_ index: Int) {
             guard index < candidates.count else {
                 completion([]); return
             }
             var request = URLRequest(url: base.appendingPathComponent(candidates[index]))
             request.timeoutInterval = 15
-            request.setValue("TweakCore/2.0", forHTTPHeaderField: "User-Agent")
+            request.setValue("TweakCore/2.0 (Hvrizxn)", forHTTPHeaderField: "User-Agent")
             request.cachePolicy = .reloadIgnoringLocalCacheData
             URLSession.shared.dataTask(with: request) { data, response, _ in
                 guard let data = data, !data.isEmpty,
@@ -205,6 +288,8 @@ final class AppModel: ObservableObject {
         }
         attempt(0)
     }
+
+    // MARK: - Local .deb handling
 
     func copyToInbox(_ source: URL) -> URL? {
         let fm = FileManager.default
@@ -247,7 +332,7 @@ final class AppModel: ObservableObject {
         }
         var lines: [String] = []
         lines.append("Payload: \(sim.payloadCompression) · \(sim.files.count) file(s) · \(sim.totalExpandedBytes) bytes")
-        lines.append("Injectables: \(sim.dylibs.count) · all signed: \(sim.allDylibsSigned ? "yes" : "no")")
+        lines.append("Injectables: \(sim.dylibs.count) · signed: \(sim.allDylibsSigned ? "yes" : "no")")
         for d in sim.dylibs { lines.append("  dylib: \(d)") }
         for p in sim.preferenceBundles { lines.append("  preference bundle: \(p)") }
         for r in sim.remoteCallScripts { lines.append("  RemoteCall script: \(r)") }
@@ -294,14 +379,124 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - Queue
+
+    func enqueueInstall(_ pkg: TCDebPackage) {
+        if isInstalled(pkg) {
+            enqueueUninstall(pkg)
+            return
+        }
+        queue.removeAll { $0.package.packageID == pkg.packageID }
+        queue.append(QueueEntry(package: pkg, action: .install))
+        queueStatus = "Queued \(pkg.name)"
+    }
+
+    func enqueueUninstall(_ pkg: TCDebPackage) {
+        queue.removeAll { $0.package.packageID == pkg.packageID }
+        queue.append(QueueEntry(package: pkg, action: .uninstall))
+        queueStatus = "Queued uninstall of \(pkg.name)"
+    }
+
+    func removeQueueEntry(_ id: UUID) {
+        queue.removeAll { $0.id == id }
+    }
+
+    func clearQueue() {
+        guard !isProcessingQueue else { return }
+        queue.removeAll()
+        queueStatus = ""
+    }
+
+    private func updateQueueEntry(_ id: UUID, status: String, failed: Bool = false) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        queue[index].status = status
+        queue[index].failed = failed
+    }
+
+    func confirmQueue() {
+        guard !isProcessingQueue, !queue.isEmpty else { return }
+        isProcessingQueue = true
+        lastError = nil
+        processQueueFront()
+    }
+
+    private func processQueueFront() {
+        guard let entry = queue.first else {
+            isProcessingQueue = false
+            isInstalling = false
+            queueStatus = "Queue complete"
+            refreshInstalled()
+            return
+        }
+        isInstalling = true
+        updateQueueEntry(entry.id, status: entry.action == .install ? "Downloading & translating…" : "Removing files…")
+        queueStatus = "\(entry.action.title) \(entry.package.name)…"
+        if entry.action == .uninstall {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ok = TCDeb.shared().tcUninstall(entry.package.packageID)
+                let errorText = TCDeb.shared().lastSimpleError
+                DispatchQueue.main.async {
+                    self.finishQueueEntry(entry, ok: ok, message: errorText)
+                }
+            }
+            return
+        }
+        installPackageNow(entry.package) { result in
+            switch result {
+            case .success:
+                self.finishQueueEntry(entry, ok: true, message: "")
+            case .failure(let error):
+                self.finishQueueEntry(entry, ok: false, message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func finishQueueEntry(_ entry: QueueEntry, ok: Bool, message: String) {
+        if ok {
+            queue.removeAll { $0.id == entry.id }
+            appendLog("\(entry.action == .install ? "Installed" : "Uninstalled") \(entry.package.name)")
+            refreshInstalled()
+            if queue.isEmpty {
+                isProcessingQueue = false
+                isInstalling = false
+                queueStatus = "Done"
+                return
+            }
+            processQueueFront()
+        } else {
+            updateQueueEntry(entry.id, status: message.isEmpty ? "Failed" : message, failed: true)
+            isProcessingQueue = false
+            isInstalling = false
+            lastError = message.isEmpty ? "Operation failed" : message
+            queueStatus = "Failed"
+        }
+    }
+
+    // MARK: - Install pipeline
+
     func install(_ pkg: TCDebPackage) {
         guard !isInstalling else { return }
         isInstalling = true
         lastError = nil
         simulationText = nil
+        installPackageNow(pkg) { result in
+            self.isInstalling = false
+            switch result {
+            case .success:
+                self.refreshInstalled()
+                self.appendLog("Installed \(pkg.name) \(pkg.version)")
+                self.selectedPackage = nil
+            case .failure(let error):
+                self.lastError = error.localizedDescription
+            }
+        }
+    }
+
+    private func installPackageNow(_ pkg: TCDebPackage,
+                                   completion: @escaping (Result<Void, Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             var localPath = pkg.localPath
-            var downloadErrorText: String?
+            var failureText: String?
             if localPath == nil {
                 var base = pkg.repoURL
                 if !base.isEmpty && !base.hasSuffix("/") { base += "/" }
@@ -315,8 +510,8 @@ final class AppModel: ObservableObject {
                 }
                 guard let remoteURL = remote else {
                     DispatchQueue.main.async {
-                        self.isInstalling = false
-                        self.lastError = "Package has no valid download URL"
+                        completion(.failure(NSError(domain: "Hvrizxn", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Package has no valid download URL"])))
                     }
                     return
                 }
@@ -324,20 +519,20 @@ final class AppModel: ObservableObject {
                 var downloaded: URL?
                 var request = URLRequest(url: remoteURL)
                 request.timeoutInterval = 45
-                request.setValue("TweakCore/2.0", forHTTPHeaderField: "User-Agent")
+                request.setValue("TweakCore/2.0 (Hvrizxn)", forHTTPHeaderField: "User-Agent")
                 URLSession.shared.downloadTask(with: request) { url, response, error in
                     defer { semaphore.signal() }
                     if let http = response as? HTTPURLResponse,
                        !(200..<300).contains(http.statusCode) {
-                        downloadErrorText = "HTTP \(http.statusCode) for \(remoteURL.absoluteString)"
+                        failureText = "HTTP \(http.statusCode) for \(remoteURL.absoluteString)"
                         return
                     }
                     if let error = error {
-                        downloadErrorText = error.localizedDescription
+                        failureText = error.localizedDescription
                         return
                     }
                     guard let url = url else {
-                        downloadErrorText = "Download produced no file"
+                        failureText = "Download produced no file"
                         return
                     }
                     let debs = URL(fileURLWithPath: TCVirtualFS.shared().rootPath)
@@ -350,62 +545,60 @@ final class AppModel: ObservableObject {
                     try? FileManager.default.removeItem(at: dest)
                     if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
                         let head = (try? Data(contentsOf: dest, options: .mappedIfSafe))?.prefix(8) ?? Data()
-                        if head != Data("!<arch>\n".utf8) {
-                            downloadErrorText = "Downloaded file is not a .deb (HTTP response likely HTML or error page)."
+                        let allowed = Data("!<arch>\n".utf8)
+                            == head || head.first == 0x1f || head.first == 0xfd ||
+                            (head.count >= 4 && head[head.startIndex] == 0x28)
+                        if !allowed {
+                            failureText = "Downloaded file is not a .deb (HTTP response likely HTML or error page)."
                             return
                         }
                         downloaded = dest
                     } else {
-                        downloadErrorText = "Could not store downloaded .deb"
+                        failureText = "Could not store downloaded .deb"
                     }
                 }.resume()
                 _ = semaphore.wait(timeout: .now() + 60)
                 localPath = downloaded?.path
             }
-            if localPath == nil {
-                var message = downloadErrorText ?? "Download failed"
+            guard let installPath = localPath else {
+                var message = failureText ?? "Download failed"
                 if let path = pkg.localPath {
                     message += "\n" + (TCDeb.shared().diagnoseArchive(atPath: path) ?? "")
                 }
                 DispatchQueue.main.async {
-                    self.isInstalling = false
-                    self.lastError = message
+                    completion(.failure(NSError(domain: "Hvrizxn", code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: message])))
                 }
                 return
             }
-            let installPath = localPath!
-            // Validate and simulate before touching the live fakeroot.
-            if let sim = TCDeb.shared().tcSimulate(installPath) {
-                if sim.dylibs.isEmpty && sim.remoteCallScripts.isEmpty && sim.preferenceBundles.isEmpty {
-                    // Still allow data packages; only warn.
+            // Dry-run validates archive/tar/env before touching live storage.
+            if TCDeb.shared().tcSimulate(installPath) == nil {
+                let simError = TCDeb.shared().lastSimpleError
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "Hvrizxn", code: 3,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            simError.isEmpty ? "Translation simulation failed" : simError])))
                 }
+                return
             }
             let watcher = TCWatcher.shared()
-            var response: String? = nil
-            if watcher.tcEnsureRunning() {
-                response = watcher.tcSend("INSTALL \(installPath)")
-            }
+            var response: String?
+            if watcher.tcEnsureRunning { response = watcher.tcSend("INSTALL \(installPath)") }
             var ok = response?.hasPrefix("OK") == true
-            if !ok {
-                ok = TCDeb.shared().tcInstall(installPath)
-            }
-            if !ok {
-                var message = response ?? "Install failed"
-                message = message.replacingOccurrences(of: "ERR ", with: "")
-                let desc = TCDeb.shared().lastSimpleError
-                if !desc.isEmpty { message = desc }
-                let diagnosis = TCDeb.shared().diagnoseArchive(atPath: installPath) ?? ""
-                DispatchQueue.main.async {
-                    self.isInstalling = false
-                    self.lastError = message + (diagnosis.isEmpty ? "" : "\n" + diagnosis)
-                }
-                return
-            }
+            if !ok { ok = TCDeb.shared().tcInstall(installPath) }
             DispatchQueue.main.async {
-                self.isInstalling = false
-                self.refreshInstalled()
-                self.appendLog("Installed \(pkg.name) \(pkg.version)")
-                self.selectedPackage = nil
+                if ok {
+                    completion(.success(()))
+                } else {
+                    var message = response ?? "Install failed"
+                    message = message.replacingOccurrences(of: "ERR ", with: "")
+                    let desc = TCDeb.shared().lastSimpleError
+                    if !desc.isEmpty { message = desc }
+                    let diagnosis = TCDeb.shared().diagnoseArchive(atPath: installPath) ?? ""
+                    completion(.failure(NSError(domain: "Hvrizxn", code: 4,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            message + (diagnosis.isEmpty ? "" : "\n" + diagnosis)])))
+                }
             }
         }
     }
@@ -421,12 +614,9 @@ final class AppModel: ObservableObject {
 
     func respring() {
         DispatchQueue.global(qos: .userInitiated).async {
-            var error: NSError?
             let watcher = TCWatcher.shared()
-            var response: String? = nil
-            if watcher.tcEnsureRunning() {
-                response = watcher.tcSend("RESPRING")
-            }
+            var response: String?
+            if watcher.tcEnsureRunning { response = watcher.tcSend("RESPRING") }
             if response?.hasPrefix("OK") != true {
                 _ = TCInjector.shared().tcRespring()
             }

@@ -18,6 +18,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *homepage;
 @property (nonatomic, copy) NSString *maintainer;
 @property (nonatomic, copy) NSString *depends;
+@property (nonatomic, copy) NSString *provides;
+@property (nonatomic, copy) NSString *conflicts;
+@property (nonatomic, copy) NSString *replaces;
+@property (nonatomic, copy) NSString *author;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *controlFields;
 @property (nonatomic) BOOL nativeTweakCore;
 @property (nonatomic, copy, nullable) NSString *localPath;
@@ -53,6 +57,7 @@ FOUNDATION_EXPORT NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NS
                                           error:(NSError **)error;
 - (nullable NSString *)diagnoseArchiveAtPath:(NSString *)path;
 - (NSArray<TCDebPackage *> *)installedPackages;
+- (NSArray<NSString *> *)missingDependenciesForPackage:(TCDebPackage *)pkg;
 - (BOOL)uninstallPackageWithID:(NSString *)packageID error:(NSError **)error;
 - (NSArray<NSDictionary *> *)registeredTweaks;
 - (BOOL)setTweak:(NSString *)path enabled:(BOOL)enabled;

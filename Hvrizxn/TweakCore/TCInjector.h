@@ -21,5 +21,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Low-level override consumed by the TweakCore Duo executor.
 FOUNDATION_EXPORT void TCSetDuoInjectionTarget(pid_t pid, const char *name);
+FOUNDATION_EXPORT void TCEnsureCompatShimAliases(void);
 
 NS_ASSUME_NONNULL_END

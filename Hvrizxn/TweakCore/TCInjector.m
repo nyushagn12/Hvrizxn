@@ -6,6 +6,8 @@
 #import "duo_milestone.h"
 #import "duo_worker_io.h"
 #import "krw.h"
+#import "TCTrustConverter.h"
+extern void TCTweakCoreWatcherLog(NSString *line);
 #import <signal.h>
 #import <dispatch/dispatch.h>
 #import <limits.h>
@@ -52,8 +54,11 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         [executables containsObject:proc.name]) return YES;
     NSArray *bundles = filter[@"Bundles"];
     if ([bundles isKindOfClass:NSArray.class]) {
-        NSString *execPath = [self executablePathForPID:proc.pid];
-        NSString *bundleID = execPath ? [self bundleIDForExecutablePath:execPath] : nil;
+        NSString *bundleID = proc.bundleIdentifier;
+        if (!bundleID.length) {
+            NSString *execPath = proc.executablePath ?: [self executablePathForPID:proc.pid];
+            bundleID = execPath ? [self bundleIDForExecutablePath:execPath] : nil;
+        }
         if (bundleID && [bundles containsObject:bundleID]) return YES;
     }
     if (filter[@"Bundles"] || filter[@"Executables"]) return NO;
@@ -70,10 +75,28 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     NSString *inBundle = [NSBundle.mainBundle.resourcePath
         stringByAppendingPathComponent:
             [NSString stringWithFormat:@"TweakCoreShims/%@", name]];
-    if ([NSFileManager.defaultManager fileExistsAtPath:inBundle]) {
-        if (![NSFileManager.defaultManager fileExistsAtPath:dest])
-            [NSFileManager.defaultManager copyItemAtPath:inBundle toPath:dest error:nil];
-        return dest;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:inBundle]) {
+        unsigned long long srcSize = [[fm attributesOfItemAtPath:inBundle error:nil][NSFileSize]
+            unsignedLongLongValue];
+        unsigned long long dstSize = [[fm attributesOfItemAtPath:dest error:nil][NSFileSize]
+            unsignedLongLongValue];
+        if (![fm fileExistsAtPath:dest] || srcSize != dstSize) {
+            [fm removeItemAtPath:dest error:nil];
+            [fm copyItemAtPath:inBundle toPath:dest error:nil];
+        }
+    }
+    if ([fm fileExistsAtPath:dest] && TCTrustInspectDylib(dest)) {
+        NSError *verifyError = nil;
+        if (!TCTrustVerifyDylib(dest, &verifyError)) {
+            NSError *signError = nil;
+            if (!TCTrustConvertDylib(dest, &signError)) {
+                if (TCTweakCoreWatcherLog)
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"Could not sign shim %@: %@", name,
+                        signError.localizedDescription ?: @"unknown"]);
+            }
+        }
     }
     return dest;
 }
@@ -93,8 +116,21 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     ];
     for (NSString *alias in aliases) {
         NSString *dest = [jbLib stringByAppendingPathComponent:alias];
-        if (![fm fileExistsAtPath:dest])
+        BOOL needsCopy = ![fm fileExistsAtPath:dest];
+        if (!needsCopy) {
+            NSError *verifyError = nil;
+            if (!TCTrustVerifyDylib(dest, &verifyError) ||
+                !TCTrustVerifyDylib(compat, &verifyError)) needsCopy = YES;
+            unsigned long long ds = [[fm attributesOfItemAtPath:dest error:nil][NSFileSize]
+                unsignedLongLongValue];
+            unsigned long long cs = [[fm attributesOfItemAtPath:compat error:nil][NSFileSize]
+                unsignedLongLongValue];
+            if (ds != cs) needsCopy = YES;
+        }
+        if (needsCopy) {
+            [fm removeItemAtPath:dest error:nil];
             [fm copyItemAtPath:compat toPath:dest error:nil];
+        }
     }
     // Also place the real shim where rootless packages expect libsubstrate.
     NSString *substrate = [jbLib stringByAppendingPathComponent:@"libsubstrate.dylib"];
@@ -146,20 +182,27 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = pacError;
         return NO;
     }
+    // Terminus' Duo worker owns the bulk-read session while a session is
+    // active. Close our outer session first and serialize every other KRW
+    // user behind the recursive lock for the whole Duo operation.
+    TCKRWLock();
+    [kernel prepareDuoSession];
     RCDuoWorkerIOPrepareLocalToken();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         RCDuoWorkerIOServer();
     });
-    usleep(150000);
+    usleep(200000);
     RCDuoWorkerIO io = {.fd = -1};
     NSError *operationError = nil;
     if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
         if (error) *error = operationError;
+        [kernel restoreBulkSessionAfterDuo];
         return NO;
     }
     if (!krw_duo_attach_worker_io(&io, &operationError)) {
-        RCDuoWorkerIOClose(&io);
+        if (!krw_duo_worker_io_quarantined()) RCDuoWorkerIOClose(&io);
         if (error) *error = operationError;
+        [kernel restoreBulkSessionAfterDuo];
         return NO;
     }
     __block BOOL started = NO;
@@ -173,8 +216,12 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     if (!started) {
         krw_duo_detach_worker_io();
-        RCDuoWorkerIOClose(&io);
+        if (!krw_duo_worker_io_quarantined()) {
+            RCDuoWorkerIOQuiesce(&io, NULL);
+            RCDuoWorkerIOClose(&io);
+        }
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
+        [kernel restoreBulkSessionAfterDuo];
         return NO;
     }
 
@@ -218,10 +265,11 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
 
     krw_duo_general_session_stop();
     krw_duo_detach_worker_io();
-    if (io.fd >= 0) {
+    if (io.fd >= 0 && !krw_duo_worker_io_quarantined()) {
         RCDuoWorkerIOQuiesce(&io, NULL);
         RCDuoWorkerIOClose(&io);
     }
+    [kernel restoreBulkSessionAfterDuo];
     if (!any) {
         if (error) *error = operationError ?: TCInjectError(7, @"injection failed");
         return NO;
@@ -282,20 +330,16 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (![dylib isKindOfClass:NSString.class] || !dylib.length) continue;
         [paths addObject:dylib];
     }
-    if (paths.count <= shimCount) {
-        if (error) *error = TCInjectError(11,
-            [NSString stringWithFormat:@"No matching tweaks for %@", proc.name]);
-        if (logBlock) logBlock([NSString stringWithFormat:
-            @"No matching tweaks for %@", proc.name]);
+    if (paths.count == 0) {
+        if (error) *error = TCInjectError(11, @"no TweakCore shims available");
         return NO;
     }
+    if (paths.count <= shimCount && logBlock)
+        logBlock([NSString stringWithFormat:@"No matching tweaks for %@", proc.name]);
     NSMutableArray<NSNumber *> *success = [NSMutableArray array];
     BOOL any = [self performBatchInjection:paths intoPID:pid proc:proc
         logBlock:logBlock error:error successList:success];
-    BOOL tweakWorked = NO;
-    for (NSUInteger i = shimCount; i < success.count; ++i)
-        if (success[i].boolValue) tweakWorked = YES;
-    return any && tweakWorked;
+    return any;
 }
 
 - (BOOL)ensureSpringBoardHook:(NSError **)error {
@@ -329,12 +373,15 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     if (TCKernel.shared.ready && krw_duo_remotecall_milestone_is_supported()) {
         TCSetDuoInjectionTarget(sb.pid, sb.name.UTF8String);
         NSError *pacError = nil;
+        BOOL respringed = NO;
         if (krw_duo_pac_self_test(NULL, &pacError)) {
+            TCKRWLock();
+            [TCKernel.shared prepareDuoSession];
             RCDuoWorkerIOPrepareLocalToken();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 RCDuoWorkerIOServer();
             });
-            usleep(150000);
+            usleep(200000);
             RCDuoWorkerIO io = {.fd = -1};
             NSError *opError = nil;
             if (RCDuoWorkerIOConnect(&io, NULL, &opError) &&
@@ -354,19 +401,21 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                         uint64_t killArgs[8] = {pidRet, SIGKILL, 0, 0, 0, 0, 0, 0};
                         uint64_t ignored = 0;
                         (void)krw_duo_general_call_name("kill", killArgs, &ignored, &opError);
-                        usleep(300000);
-                        krw_duo_general_session_stop();
-                        krw_duo_detach_worker_io();
-                        RCDuoWorkerIOQuiesce(&io, NULL);
-                        RCDuoWorkerIOClose(&io);
-                        return YES;
+                        respringed = YES;
                     }
                     krw_duo_general_session_stop();
                 }
                 krw_duo_detach_worker_io();
-                RCDuoWorkerIOQuiesce(&io, NULL);
-                RCDuoWorkerIOClose(&io);
+                if (!krw_duo_worker_io_quarantined()) {
+                    RCDuoWorkerIOQuiesce(&io, NULL);
+                    RCDuoWorkerIOClose(&io);
+                }
             }
+            [TCKernel.shared restoreBulkSessionAfterDuo];
+        }
+        if (respringed) {
+            usleep(300000);
+            return YES;
         }
     }
     if (kill(sb.pid, SIGKILL) == 0) return YES;
@@ -376,3 +425,8 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
 }
 
 @end
+
+void TCEnsureCompatShimAliases(void) {
+    [[TCInjector shared] installCompatShimAliases];
+}
+

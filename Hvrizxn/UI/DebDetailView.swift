@@ -3,162 +3,258 @@ import SwiftUI
 struct DebDetailView: View {
     @EnvironmentObject var model: AppModel
     let package: TCDebPackage
-    @State private var showSimulation = false
-
-    private var isInstalled: Bool {
-        model.installed.contains {
-            $0.packageID == package.packageID && $0.version == package.version
-        }
-    }
 
     var body: some View {
         NavigationStack {
+            PackageDetailView(package: package, showDone: true)
+                .environmentObject(model)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { model.selectedPackage = nil }
+                            .foregroundStyle(SileoTheme.accent)
+                    }
+                }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+struct PackageDetailView: View {
+    @EnvironmentObject var model: AppModel
+    let package: TCDebPackage
+    var showDone: Bool = false
+    @State private var showSimulation = false
+
+    private var installed: Bool { model.isInstalled(package) }
+    private var queuedEntry: QueueEntry? {
+        model.queue.first { $0.package.packageID == package.packageID }
+    }
+
+    var body: some View {
+        ZStack {
+            SileoBackground()
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack(spacing: 14) {
-                        PackageIcon(pkg: package, size: 74, corner: 18, font: 30)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(package.name)
-                                .font(.title2.weight(.bold))
-                            Text("\(package.packageID) · \(package.version)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 6) {
-                                if package.nativeTweakCore {
-                                    Text("Native TweakCore")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(Color.blue.opacity(0.22))
-                                        .clipShape(Capsule())
-                                } else {
-                                    Text("Rootless deb · translated")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(Color.purple.opacity(0.22))
-                                        .clipShape(Capsule())
-                                }
-                            }
-                        }
-                    }
-
-                    if !package.packageDescription.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Description").font(.headline)
-                            Text(package.packageDescription)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.white.opacity(0.05))
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                    }
-
-                    VStack(spacing: 10) {
-                        MetadataRow(label: "Architecture", value: package.architecture.isEmpty ? "all" : package.architecture)
-                        MetadataRow(label: "Section", value: package.section.isEmpty ? "Tweaks" : package.section)
-                        if !package.repoName.isEmpty {
-                            MetadataRow(label: "Source", value: package.repoName)
-                        }
-                        if !package.maintainer.isEmpty {
-                            MetadataRow(label: "Maintainer", value: package.maintainer)
-                        }
-                        if !package.depends.isEmpty {
-                            MetadataRow(label: "Depends", value: package.depends)
-                        }
-                        if !package.homepage.isEmpty {
-                            MetadataRow(label: "Homepage", value: package.homepage)
-                        }
-                        MetadataRow(label: "Storage", value: "/var/mobile/TweakCore/rootfs/var/jb")
-                    }
-                    .padding(14)
-                    .background(Color.white.opacity(0.05))
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-
-                    if let local = package.localPath, !local.isEmpty {
-                        Button {
-                            model.simulate(package)
-                            showSimulation = true
-                        } label: {
-                            Label("Simulate Translation (dry run)", systemImage: "checklist")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if model.isInstalling {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Translating, signing and installing through TweakCore…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                    } else if isInstalled {
-                        VStack(spacing: 10) {
-                            Label("Installed", systemImage: "checkmark.circle.fill")
-                                .font(.headline)
-                                .foregroundStyle(.green)
-                            Button {
-                                model.respring()
-                            } label: {
-                                Label("Respring SpringBoard", systemImage: "arrow.clockwise")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    } else {
-                        Button {
-                            model.install(package)
-                        } label: {
-                            Label("Install Package", systemImage: "arrow.down.circle.fill")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color(red: 0.48, green: 0.30, blue: 1.0))
-                        .disabled(model.isInstalling)
-                    }
-
+                VStack(alignment: .leading, spacing: 14) {
+                    headerCard
+                    descriptionCard
+                    infoCard
+                    actionsCard
                     if let error = model.lastError, !error.isEmpty {
-                        Text(error)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(SileoTheme.red)
+                            Text(error)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(SileoTheme.red.opacity(0.92))
+                                .textSelection(.enabled)
+                        }
+                        .sileoCard(padding: 13)
                     }
                 }
-                .padding(18)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 26)
             }
-            .navigationTitle("Package Details")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { model.selectedPackage = nil }
-                }
-            }
-            .sheet(isPresented: $showSimulation) {
-                NavigationStack {
+        }
+        .navigationTitle(package.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showSimulation) {
+            NavigationStack {
+                ZStack {
+                    SileoBackground()
                     ScrollView {
                         Text(model.simulationText ?? "No simulation result")
-                            .font(.caption.monospaced())
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(SileoTheme.secondaryText)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(16)
                             .textSelection(.enabled)
                     }
-                    .navigationTitle("Translation Plan")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Done") { showSimulation = false }
-                        }
+                }
+                .navigationTitle("Translation Plan")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { showSimulation = false }
+                            .foregroundStyle(SileoTheme.accent)
                     }
                 }
             }
+            .preferredColorScheme(.dark)
         }
+    }
+
+    private var headerCard: some View {
+        HStack(alignment: .top, spacing: 15) {
+            PackageIcon(pkg: package, size: 80, corner: 20, font: 32)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(package.name)
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(.white)
+                Text(package.packageID)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(SileoTheme.secondaryText)
+                HStack(spacing: 6) {
+                    SileoPill(text: package.version.isEmpty ? "1.0" : package.version,
+                              color: SileoTheme.accent)
+                    if package.nativeTweakCore {
+                        SileoPill(text: "NATIVE", color: SileoTheme.green)
+                    } else {
+                        SileoPill(text: "ROOTLESS → TweakCore", color: SileoTheme.accentBlue)
+                    }
+                }
+                if installed {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SileoTheme.green)
+                        Text("Installed")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(SileoTheme.green)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .sileoCard(padding: 15, radius: 20)
+    }
+
+    private var descriptionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SileoSectionTitle(title: "Description")
+            Text(package.packageDescription.isEmpty ? "No description provided." : package.packageDescription)
+                .font(.system(size: 13.5))
+                .foregroundStyle(SileoTheme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .sileoCard(padding: 14, radius: 18)
+    }
+
+    private var infoCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SileoSectionTitle(title: "Information")
+            VStack(spacing: 0) {
+                MetadataRow(label: "Version", value: package.version.isEmpty ? "—" : package.version)
+                Divider().background(SileoTheme.stroke)
+                MetadataRow(label: "Architecture", value: package.architecture.isEmpty ? "all" : package.architecture)
+                Divider().background(SileoTheme.stroke)
+                MetadataRow(label: "Section", value: package.section.isEmpty ? "Tweaks" : package.section)
+                if !package.repoName.isEmpty {
+                    Divider().background(SileoTheme.stroke)
+                    MetadataRow(label: "Source", value: package.repoName)
+                }
+                if !package.maintainer.isEmpty {
+                    Divider().background(SileoTheme.stroke)
+                    MetadataRow(label: "Maintainer", value: package.maintainer)
+                }
+                if !package.depends.isEmpty {
+                    Divider().background(SileoTheme.stroke)
+                    MetadataRow(label: "Depends", value: package.depends)
+                }
+                if !package.homepage.isEmpty {
+                    Divider().background(SileoTheme.stroke)
+                    MetadataRow(label: "Homepage", value: package.homepage)
+                }
+                Divider().background(SileoTheme.stroke)
+                MetadataRow(label: "Storage", value: "/var/jb → rootfs/var/jb")
+            }
+            .padding(.horizontal, 2)
+        }
+        .sileoCard(padding: 14, radius: 18)
+    }
+
+    private var actionsCard: some View {
+        VStack(spacing: 10) {
+            if model.isInstalling || model.isProcessingQueue {
+                HStack(spacing: 9) {
+                    ProgressView().tint(SileoTheme.accent)
+                    Text(model.isProcessingQueue ? "Processing queue…" : "Translating & installing…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(SileoTheme.secondaryText)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .sileoCard(padding: 10, radius: 14)
+            }
+
+            if installed {
+                if let entry = queuedEntry, entry.action == .uninstall {
+                    actionButton(title: "Queued for Uninstall", icon: "clock.fill",
+                                 colors: [Color.gray.opacity(0.65), Color.gray.opacity(0.45)],
+                                 disabled: true) {}
+                } else {
+                    actionButton(title: "Uninstall", icon: "trash.fill",
+                                 colors: [SileoTheme.red, Color(red: 0.78, green: 0.16, blue: 0.28)]) {
+                        model.enqueueUninstall(package)
+                    }
+                }
+            } else if let entry = queuedEntry, entry.action == .install {
+                actionButton(title: entry.failed ? "Retry in Queue" : "Queued",
+                             icon: entry.failed ? "arrow.clockwise" : "clock.fill",
+                             colors: [SileoTheme.accent.opacity(0.7), SileoTheme.accentBlue.opacity(0.7)],
+                             disabled: !entry.failed) {
+                    model.enqueueInstall(package)
+                }
+            } else {
+                actionButton(title: "Install", icon: "arrow.down.circle.fill",
+                             colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                             disabled: false) {
+                    model.enqueueInstall(package)
+                }
+            }
+
+            if let local = package.localPath, !local.isEmpty {
+                Button {
+                    model.simulate(package)
+                    showSimulation = true
+                } label: {
+                    Label("Simulate Translation", systemImage: "checklist")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(SileoTheme.card)
+                        .foregroundStyle(SileoTheme.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13).stroke(SileoTheme.stroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            if installed {
+                Button {
+                    model.respring()
+                } label: {
+                    Label("Respring SpringBoard", systemImage: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(SileoTheme.card)
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13).stroke(SileoTheme.stroke, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func actionButton(title: String, icon: String, colors: [Color],
+                              disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                Text(title)
+                    .font(.system(size: 16, weight: .bold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+            .foregroundStyle(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .shadow(color: (colors.first ?? .clear).opacity(disabled ? 0 : 0.28), radius: 12, y: 5)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled || model.isProcessingQueue)
+        .opacity(disabled ? 0.78 : 1)
     }
 }
 
@@ -166,10 +262,17 @@ struct MetadataRow: View {
     let label: String
     let value: String
     var body: some View {
-        HStack(alignment: .top) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Spacer()
-            Text(value).font(.caption.monospaced()).multilineTextAlignment(.trailing)
+        HStack(alignment: .top, spacing: 12) {
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(SileoTheme.tertiaryText)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(SileoTheme.secondaryText)
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
         }
+        .padding(.vertical, 8)
     }
 }

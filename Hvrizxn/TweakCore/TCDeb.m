@@ -2,6 +2,7 @@
 #import "TCCompression.h"
 #import "TCVirtualFS.h"
 #import "TCTrustConverter.h"
+#import "TCInjector.h"
 #import <spawn.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
@@ -130,6 +131,10 @@ static TCDebPackage *TCPackageFromFields(NSDictionary<NSString *, NSString *> *f
     p.homepage = fields[@"Homepage"] ?: @"";
     p.maintainer = fields[@"Maintainer"] ?: @"";
     p.depends = fields[@"Depends"] ?: @"";
+    p.provides = fields[@"Provides"] ?: @"";
+    p.conflicts = fields[@"Conflicts"] ?: @"";
+    p.replaces = fields[@"Replaces"] ?: @"";
+    p.author = fields[@"Author"] ?: @"";
     p.filename = fields[@"Filename"] ?: @"";
     p.repoURL = repoURL ?: @"";
     p.repoName = repoName ?: @"";
@@ -581,12 +586,72 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         p.maintainer = dict[@"maintainer"] ?: @"";
         p.homepage = dict[@"homepage"] ?: @"";
         p.nativeTweakCore = [dict[@"native"] boolValue];
+        p.provides = dict[@"provides"] ?: @"";
+        p.author = dict[@"author"] ?: @"";
+        p.depends = dict[@"depends"] ?: @"";
         p.tweakPaths = dict[@"tweakPaths"] ?: @[];
         p.installedFiles = dict[@"files"] ?: @[];
         p.remoteScripts = dict[@"remoteScripts"] ?: @[];
         [out addObject:p];
     }
     return out;
+}
+
+static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
+    if (!field.length) return @[];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *raw in [field componentsSeparatedByString:@","]) {
+        NSString *piece = [raw stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!piece.length) continue;
+        // Alternatives: take the first alternative for availability reporting.
+        NSArray *alts = [piece componentsSeparatedByString:@"|"];
+        for (NSString *alt in alts) {
+            NSString *clean = [alt stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet];
+            NSRange paren = [clean rangeOfString:@"("];
+            if (paren.location != NSNotFound)
+                clean = [[clean substringToIndex:paren.location]
+                    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            NSRange colon = [clean rangeOfString:@":"];
+            if (colon.location != NSNotFound)
+                clean = [clean substringToIndex:colon.location];
+            if (clean.length) [names addObject:clean];
+            break;
+        }
+    }
+    return names;
+}
+
+- (NSArray<NSString *> *)missingDependenciesForPackage:(TCDebPackage *)pkg {
+    static NSSet<NSString *> *virtual;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        virtual = [NSSet setWithArray:@[
+            @"firmware", @"mobilesubstrate", @"substrate", @"libsubstrate",
+            @"libhooker", @"preferenceloader", @"rocketbootstrap", @"libsandy",
+            @"libc", @"cydia", @"dpkg", @"tweakcore", @"base", @"essential",
+            @"cy+cpu.arm64", @"cy+kernel.darwin", @"firmware-sbin",
+            @"com.hvrizxn.tweakcore", @"libcolorpicker", @"libcephei",
+            @"com.opa334.ccsupport", @"openssh", @"uikittools", @"apt",
+            @"libactivator", @"libstatusbar", @"applist", @"libbulletin",
+        ]]);
+    });
+    NSMutableSet<NSString *> *available = [NSMutableSet setWithSet:virtual];
+    NSArray<TCDebPackage *> *installed = [self installedPackages];
+    for (TCDebPackage *p in installed) {
+        if (p.packageID.length) [available addObject:p.packageID];
+        for (NSString *n in TCParseDependencyNames(p.provides)) [available addObject:n];
+    }
+    if (pkg.packageID.length) [available addObject:pkg.packageID];
+    for (NSString *n in TCParseDependencyNames(pkg.provides)) [available addObject:n];
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    for (NSString *dep in TCParseDependencyNames(pkg.depends)) {
+        if (![available containsObject:dep] &&
+            ![available containsObject:[dep lowercaseString]])
+            [missing addObject:dep];
+    }
+    return missing;
 }
 
 - (NSArray<NSDictionary *> *)registeredTweaks {
@@ -706,6 +771,11 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         [tweakRelPaths addObject:rel];
     }
 
+    NSArray<NSDictionary *> *oldInstalled = [NSArray arrayWithContentsOfFile:
+        TCVirtualFS.shared.installedPlistPath] ?: @[];
+    NSDictionary *oldRecord = nil;
+    for (NSDictionary *rec in oldInstalled)
+        if ([rec[@"packageID"] isEqualToString:pkg.packageID]) { oldRecord = rec; break; }
     NSMutableArray<NSString *> *installedFiles = [NSMutableArray array];
     if (![self mergeStaging:staging intoRoot:TCVirtualFS.shared.rootPath
                   backupDir:backup files:installedFiles error:error]) {
@@ -724,8 +794,11 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     [fm removeItemAtPath:staging error:nil];
     [fm removeItemAtPath:backup error:nil];
 
-    // Sign every Mach-O payload (dylibs, MH_BUNDLE preference executables,
-    // command-line tools) with the real ad-hoc signer, not only tweak dylibs.
+    // Ensure substrate/hooker/Sandy/RocketBootstrap compatibility aliases are
+    // present before dependency rewriting; then rewrite every Mach-O payload's
+    // /var/jb and translated /usr/lib dependencies to @loader_path-relative
+    // paths, and finally rebuild its ad-hoc SHA-256 code signature.
+    TCEnsureCompatShimAliases();
     for (NSString *rel in installedFiles) {
         NSString *abs = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:rel];
         NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:abs];
@@ -737,10 +810,26 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
                      (m[0] == 0xca && m[1] == 0xfe && m[2] == 0xba &&
                       (m[3] == 0xbe || m[3] == 0xbf));
         if (!machO) continue;
+        NSError *rewriteError = nil;
+        if (!TCTrustRewriteDependencies(abs, rel, TCVirtualFS.shared.rootPath,
+                                        &rewriteError) && logBlock) {
+            logBlock([NSString stringWithFormat:@"Dependency rewrite: %@: %@",
+                rel, rewriteError.localizedDescription ?: @"failed"]);
+        }
         NSError *signError = nil;
         if (!TCTrustConvertDylib(abs, &signError) && logBlock) {
             logBlock([NSString stringWithFormat:@"Trust converter: %@: %@",
                 rel, signError.localizedDescription ?: @"ad-hoc signing failed"]);
+        }
+    }
+    // Remove files that belonged to an older version of this package but are
+    // no longer present in the new payload.
+    NSMutableSet<NSString *> *newFileSet = [NSMutableSet setWithArray:installedFiles];
+    for (NSString *oldRel in oldRecord[@"files"] ?: @[]) {
+        if (![newFileSet containsObject:oldRel]) {
+            NSString *oldAbs = [TCVirtualFS.shared.rootPath
+                stringByAppendingPathComponent:oldRel];
+            [fm removeItemAtPath:oldAbs error:nil];
         }
     }
 
@@ -753,16 +842,15 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     // Registry entries point at the final live fakeroot paths.
     NSMutableArray<NSDictionary *> *registry = [[self registeredTweaks] mutableCopy]
         ?: [NSMutableArray array];
+    [registry filterUsingPredicate:[NSPredicate predicateWithBlock:
+        ^BOOL(NSDictionary *e, NSDictionary *bindings) {
+            return ![e[@"package"] isEqualToString:pkg.packageID];
+        }]];
     NSMutableArray<NSString *> *tweakPaths = [NSMutableArray array];
     for (NSString *rel in tweakRelPaths) {
         NSString *dylibAbs = [TCVirtualFS.shared.rootPath
             stringByAppendingPathComponent:rel];
         [tweakPaths addObject:dylibAbs];
-        NSError *signError = nil;
-        if (!TCTrustConvertDylib(dylibAbs, &signError) && logBlock) {
-            logBlock([NSString stringWithFormat:@"Trust converter: %@: %@",
-                rel, signError.localizedDescription ?: @"ad-hoc signing failed"]);
-        }
         NSString *plist = [[dylibAbs stringByDeletingPathExtension]
             stringByAppendingPathExtension:@"plist"];
         NSDictionary *filter = nil;
@@ -790,6 +878,9 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     // Import Cyanide/RemoteCall JavaScript tweaks into TweakCore's RemoteTweaks
     // directory so the runtime can execute translated remote-call payloads.
     NSMutableArray<NSString *> *remoteScriptPaths = [NSMutableArray array];
+    NSString *remotePkgDir = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"RemoteTweaks/%@", pkg.packageID]];
+    [fm removeItemAtPath:remotePkgDir error:nil];
     for (NSString *rel in installedFiles) {
         if (![rel.pathExtension.lowercaseString isEqualToString:@"js"]) continue;
         NSString *src = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:rel];
@@ -799,8 +890,7 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         if (!([text containsString:@"r_msg"] || [text containsString:@"r_class"] ||
               [text containsString:@"Native.callSymbol"] || [text containsString:@"RemoteCall"] ||
               [text containsString:@"nativeCallBuff"])) continue;
-        NSString *dir = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"RemoteTweaks/%@", pkg.packageID]];
+        NSString *dir = remotePkgDir;
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString *dst = [dir stringByAppendingPathComponent:rel.lastPathComponent];
         [fm removeItemAtPath:dst error:nil];
@@ -832,6 +922,9 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         @"architecture": pkg.architecture,
         @"section": pkg.section,
         @"maintainer": pkg.maintainer,
+        @"author": pkg.author ?: @"",
+        @"depends": pkg.depends ?: @"",
+        @"provides": pkg.provides ?: @"",
         @"homepage": pkg.homepage,
         @"native": @(pkg.nativeTweakCore),
         @"tweakPaths": tweakPaths,
@@ -1027,6 +1120,11 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
             NSDictionary *inspect = TCTrustInspectDylib(absPath);
             if (inspect) {
                 [dylibs addObject:rel];
+                NSError *rewriteError = nil;
+                if (!TCTrustRewriteDependencies(absPath, rel, staging, &rewriteError))
+                    [warnings addObject:[NSString stringWithFormat:
+                        @"%@: dependency rewrite: %@", rel,
+                        rewriteError.localizedDescription ?: @"failed"]];
                 NSError *signError = nil;
                 if (TCTrustConvertDylib(absPath, &signError)) {
                     NSDictionary *after = TCTrustInspectDylib(absPath);

@@ -18,22 +18,31 @@ static TCVirtualFS *gSharedFS;
     self = [super init];
     if (!self) return nil;
 
-    NSString *candidate = @"/var/mobile/TweakCore";
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSError *error = nil;
-    BOOL real = NO;
-    if ([fm createDirectoryAtPath:candidate withIntermediateDirectories:YES
-                       attributes:nil error:&error]) {
-        NSString *probe = [candidate stringByAppendingPathComponent:
-            @".write-probe"];
+    // Prefer a path that SpringBoard/Preferences can also read under their
+    // sandbox. If the app itself is sandboxed none of the shared paths will
+    // be writable and we fall back to its container (the runner logs this).
+    NSArray<NSString *> *candidates = @[
+        @"/var/mobile/TweakCore",
+        @"/var/mobile/Library/TweakCore",
+        @"/var/mobile/Media/TweakCore",
+        @"/var/tmp/TweakCore",
+    ];
+    NSString *chosen = nil;
+    for (NSString *candidate in candidates) {
+        NSError *error = nil;
+        if (![fm createDirectoryAtPath:candidate withIntermediateDirectories:YES
+                            attributes:nil error:&error]) continue;
+        NSString *probe = [candidate stringByAppendingPathComponent:@".write-probe"];
         if ([@"ok" writeToFile:probe atomically:YES
                       encoding:NSUTF8StringEncoding error:nil]) {
             [fm removeItemAtPath:probe error:nil];
-            real = YES;
+            chosen = candidate;
+            break;
         }
     }
-    if (real) {
-        _rootPath = candidate;
+    if (chosen) {
+        _rootPath = chosen;
         _usingRealSystemPath = YES;
     } else {
         NSString *docs = [NSSearchPathForDirectoriesInDomains(

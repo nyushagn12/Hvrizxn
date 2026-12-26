@@ -427,9 +427,13 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         NSDictionary *effectivePax = pax ?: globalPax;
         if (longName.length) { path = longName; longName = nil; }
         if (longLink.length) { strlcpy(linkname, longLink.UTF8String, sizeof(linkname)); longLink = nil; }
-        if (effectivePax[@"path"].length) path = effectivePax[@"path"];
-        if (effectivePax[@"linkpath"].length && linkname[0] == 0)
-            strlcpy(linkname, effectivePax[@"linkpath"].UTF8String, sizeof(linkname));
+        id paxPathObj = effectivePax[@"path"];
+        if ([paxPathObj isKindOfClass:NSString.class] && [(NSString *)paxPathObj length])
+            path = (NSString *)paxPathObj;
+        id paxLinkObj = effectivePax[@"linkpath"];
+        if ([paxLinkObj isKindOfClass:NSString.class] &&
+            [(NSString *)paxLinkObj length] && linkname[0] == 0)
+            strlcpy(linkname, [(NSString *)paxLinkObj UTF8String], sizeof(linkname));
         pax = nil;
 
         NSString *normalized = TCNormalizeRelativePath(path);

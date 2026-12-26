@@ -624,10 +624,10 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
 }
 
 - (NSArray<NSString *> *)missingDependenciesForPackage:(TCDebPackage *)pkg {
-    static NSSet<NSString *> *virtual;
+    static NSSet<NSString *> *builtinDeps;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        virtual = [NSSet setWithArray:@[
+        builtinDeps = [NSSet setWithArray:@[
             @"firmware", @"mobilesubstrate", @"substrate", @"libsubstrate",
             @"libhooker", @"preferenceloader", @"rocketbootstrap", @"libsandy",
             @"libc", @"cydia", @"dpkg", @"tweakcore", @"base", @"essential",
@@ -637,7 +637,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
             @"libactivator", @"libstatusbar", @"applist", @"libbulletin",
         ]]);
     });
-    NSMutableSet<NSString *> *available = [NSMutableSet setWithSet:virtual];
+    NSMutableSet<NSString *> *available = [NSMutableSet setWithSet:builtinDeps];
     NSArray<TCDebPackage *> *installed = [self installedPackages];
     for (TCDebPackage *p in installed) {
         if (p.packageID.length) [available addObject:p.packageID];

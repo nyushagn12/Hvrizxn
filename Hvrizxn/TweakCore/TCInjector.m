@@ -240,12 +240,26 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
             if (krw_duo_general_call_name("malloc", mallocArgs, &remoteString, &opError) &&
                 remoteString) {
                 if (krw_duo_general_write(remoteString, utf8, length, &opError)) {
-                    uint64_t dlArgs[8] = {remoteString, 2 /* RTLD_NOW */, 0, 0, 0, 0, 0, 0};
+                    uint64_t dlArgs[8] = {remoteString, 0x102 /* RTLD_NOW | RTLD_GLOBAL */,
+                                          0, 0, 0, 0, 0, 0};
                     uint64_t handle = 0;
                     ok = krw_duo_general_call_name("dlopen", dlArgs, &handle, &opError) && handle != 0;
-                    if (!ok && !opError)
-                        opError = TCInjectError(6,
-                            @"target dlopen returned NULL (missing/invalid dylib)");
+                    if (!ok) {
+                        uint64_t errPtr = 0;
+                        uint64_t zero[8] = {0};
+                        if (krw_duo_general_call_name("dlerror", zero, &errPtr, nil) &&
+                            errPtr > 0x100000000ULL) {
+                            char errBuf[256] = {0};
+                            if (krw_duo_general_read(errPtr, errBuf, sizeof(errBuf) - 1, nil) &&
+                                errBuf[0]) {
+                                opError = TCInjectError(6, [NSString stringWithFormat:
+                                    @"target dlopen failed: %s", errBuf]);
+                            }
+                        }
+                        if (!opError)
+                            opError = TCInjectError(6,
+                                @"target dlopen returned NULL (missing/invalid dylib)");
+                    }
                     uint64_t freeArgs[8] = {remoteString, 0, 0, 0, 0, 0, 0, 0};
                     uint64_t ignored = 0;
                     krw_duo_general_call_name("free", freeArgs, &ignored, nil);

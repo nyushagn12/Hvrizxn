@@ -207,12 +207,15 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *hookError = nil;
         TCProcessInfo *sbNow = [TCProcess.shared processNamed:@"SpringBoard"];
         if (sbNow) atomic_store(&gTCLastSpringBoardPID, sbNow.pid);
-        if (![TCInjector.shared ensureSpringBoardHook:&hookError])
+        BOOL hookOK = [TCInjector.shared ensureSpringBoardHook:&hookError];
+        if (!hookOK)
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
         TCWatcherWriteState(@"ready");
-        return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
-            k.kernelSlide, k.kernelBase];
+        return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx hook=%d%@",
+            k.kernelSlide, k.kernelBase, hookOK,
+            hookOK ? @"" : [NSString stringWithFormat:@" hook_error=%@",
+                hookError.localizedDescription ?: @"unknown"]];
     }
     if ([trimmed hasPrefix:@"INSTALL "]) {
         NSString *path = [[trimmed substringFromIndex:8]
@@ -223,13 +226,28 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             error:&error];
         if (!ok) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"install failed"];
+        NSMutableString *injectInfo = [NSMutableString string];
+        NSError *sbInjectError = nil;
         TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
-        if (sb) [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
-            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
+        BOOL sbOK = sb ? [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
+            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+            error:&sbInjectError] : NO;
+        if (sb) {
+            [injectInfo appendFormat:@"\nspringboard_inject=%d", sbOK];
+            if (!sbOK) [injectInfo appendFormat:@" springboard_error=%@",
+                sbInjectError.localizedDescription ?: @"unknown"];
+        }
         TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
-        if (prefs) [TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
-            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
-        return @"OK installed";
+        if (prefs) {
+            NSError *prefsError = nil;
+            BOOL prefsOK = [TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
+                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                error:&prefsError];
+            [injectInfo appendFormat:@"\npreferences_inject=%d", prefsOK];
+            if (!prefsOK) [injectInfo appendFormat:@" preferences_error=%@",
+                prefsError.localizedDescription ?: @"unknown"];
+        }
+        return [@"OK installed" stringByAppendingString:injectInfo];
     }
     if ([trimmed hasPrefix:@"SIMULATE "]) {
         NSString *path = [[trimmed substringFromIndex:9]

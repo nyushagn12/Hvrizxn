@@ -32,7 +32,7 @@ jobs:
             -DXZ_USE_CRC64=1 -DXZ_USE_SHA256=1 -DXZ_DEC_ANY_CHECK=1 \
             -DXZ_DEC_CONCATENATED=1 -DXZ_DEC_X86=1 -DXZ_DEC_ARM=1 \
             -DXZ_DEC_ARMTHUMB=1 -DXZ_DEC_ARM64=1 -DXZ_DEC_RISCV=1 \
-            -DXZ_DEC_POWERPC=1 -DXZ_DEC_IA64=1 -DXZ_DEC_SPARC=1 \
+            -DXZ_DEC_POWERPC=1 -DXZ_DEC_IA64=1 -DXZ_DEC_SPARC=1 -DZSTD_DISABLE_ASM=1 \
             Hvrizxn/TweakCore/TCDeb.m \
             Hvrizxn/TweakCore/TCVirtualFS.m \
             Hvrizxn/TweakCore/TCCompression.m \
@@ -42,7 +42,7 @@ jobs:
             Hvrizxn/TweakCore/Compression/zstd/common/*.c \
             Hvrizxn/TweakCore/Compression/zstd/decompress/*.c \
             Hvrizxn/TweakCore/Compression/bzip2/{blocksort,huffman,crctable,randtable,compress,decompress,bzlib}.c \
-            Hvrizxn/TweakCore/Compression/lz4/{lz4,lz4frame,xxhash}.c \
+            Hvrizxn/TweakCore/Compression/lz4/{lz4,lz4hc,lz4frame,xxhash}.c \
             Hvrizxn/TweakCore/Compression/lzma/LzmaDec.c \
             -framework Foundation -lz -o /tmp/deb_cli
       - name: Build package payload and compressed debs

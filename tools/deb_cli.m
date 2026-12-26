@@ -51,8 +51,8 @@ int main(int argc, char **argv) {
                         error.localizedDescription.UTF8String ?: "unknown");
                     rc = 1; continue;
                 }
-                printf("INSTALL OK id=%@ root=%s\n",
-                    TCDeb.shared.installedPackages.firstObject.packageID,
+                printf("INSTALL OK id=%s root=%s\n",
+                    TCDeb.shared.installedPackages.firstObject.packageID.UTF8String,
                     TCVirtualFS.shared.rootPath.UTF8String);
                 for (TCDebPackage *p in TCDeb.shared.installedPackages)
                     printf("  installed: %s %s tweaks=%lu files=%lu\n",

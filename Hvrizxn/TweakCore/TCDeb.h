@@ -13,9 +13,15 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *filename;
 @property (nonatomic, copy) NSString *repoURL;
 @property (nonatomic, copy) NSString *repoName;
+@property (nonatomic, copy) NSString *iconURL;
+@property (nonatomic, copy) NSString *iconSymbol;
+@property (nonatomic, copy) NSString *homepage;
+@property (nonatomic, copy) NSString *maintainer;
+@property (nonatomic, copy) NSString *depends;
 @property (nonatomic) BOOL nativeTweakCore;
 @property (nonatomic, copy, nullable) NSString *localPath;
 @property (nonatomic, strong) NSArray<NSString *> *tweakPaths;
+@property (nonatomic, strong) NSArray<NSString *> *installedFiles;
 @end
 
 FOUNDATION_EXPORT NSData * _Nullable TCGunzipData(NSData *data, NSError **error);

@@ -110,9 +110,18 @@ static TCVirtualFS *gSharedFS;
 
 - (NSString *)resolvePackagePayloadPath:(NSString *)payloadPath
                                  native:(BOOL)native {
+    return [self resolvePackagePayloadPath:payloadPath native:native
+                                 baseRoot:self.rootPath];
+}
+
+- (NSString *)resolvePackagePayloadPath:(NSString *)payloadPath
+                                 native:(BOOL)native
+                               baseRoot:(NSString *)baseRoot {
     NSString *clean = payloadPath;
     while ([clean hasPrefix:@"./"]) clean = [clean substringFromIndex:2];
     while ([clean hasPrefix:@"/"]) clean = [clean substringFromIndex:1];
+    while ([clean containsString:@"//"])
+        clean = [clean stringByReplacingOccurrencesOfString:@"//" withString:@"/"];
     if (!native) {
         if (![clean hasPrefix:@"var/jb/"] &&
             ![clean hasPrefix:@"var/mobile/TweakCore/"] &&
@@ -123,7 +132,19 @@ static TCVirtualFS *gSharedFS;
             clean = [@"var/jb/" stringByAppendingString:clean];
         }
     }
-    return [self resolveVirtualPath:[@"/" stringByAppendingString:clean]];
+    NSString *rootfs = [baseRoot stringByAppendingPathComponent:@"rootfs"];
+    if ([clean hasPrefix:@"var/mobile/TweakCore/"]) {
+        return [baseRoot stringByAppendingPathComponent:
+            [clean substringFromIndex:@"var/mobile/TweakCore/".length]];
+    }
+    if ([clean isEqualToString:@"var/mobile/TweakCore"])
+        return baseRoot;
+    if ([clean hasPrefix:@"var/jb/"]) {
+        return [rootfs stringByAppendingPathComponent:clean];
+    }
+    if ([clean isEqualToString:@"var/jb"])
+        return [rootfs stringByAppendingPathComponent:@"var/jb"];
+    return [rootfs stringByAppendingPathComponent:clean];
 }
 
 - (BOOL)writeData:(NSData *)data toPath:(NSString *)path error:(NSError **)error {

@@ -28,6 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// translated into the /var/jb prefix when they omit it.
 - (NSString *)resolvePackagePayloadPath:(NSString *)payloadPath
                                  native:(BOOL)native;
+- (NSString *)resolvePackagePayloadPath:(NSString *)payloadPath
+                                 native:(BOOL)native
+                               baseRoot:(NSString *)baseRoot;
 - (BOOL)writeData:(NSData *)data toPath:(NSString *)path error:(NSError **)error;
 - (nullable NSData *)readDataAtPath:(NSString *)path;
 - (BOOL)writeJSONObject:(id)object toPath:(NSString *)path error:(NSError **)error;

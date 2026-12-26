@@ -184,7 +184,8 @@ struct PackageDetailView: View {
                                  disabled: true) {}
                 } else {
                     actionButton(title: "Uninstall", icon: "trash.fill",
-                                 colors: [SileoTheme.red, Color(red: 0.78, green: 0.16, blue: 0.28)]) {
+                                 colors: [SileoTheme.red, Color(red: 0.78, green: 0.16, blue: 0.28)],
+                                 disabled: false) {
                         model.enqueueUninstall(package)
                     }
                 }

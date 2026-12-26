@@ -583,7 +583,7 @@ final class AppModel: ObservableObject {
             }
             let watcher = TCWatcher.shared()
             var response: String?
-            if watcher.tcEnsureRunning { response = watcher.tcSend("INSTALL \(installPath)") }
+            if watcher.tcEnsureRunning() { response = watcher.tcSend("INSTALL \(installPath)") }
             var ok = response?.hasPrefix("OK") == true
             if !ok { ok = TCDeb.shared().tcInstall(installPath) }
             DispatchQueue.main.async {
@@ -616,7 +616,7 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let watcher = TCWatcher.shared()
             var response: String?
-            if watcher.tcEnsureRunning { response = watcher.tcSend("RESPRING") }
+            if watcher.tcEnsureRunning() { response = watcher.tcSend("RESPRING") }
             if response?.hasPrefix("OK") != true {
                 _ = TCInjector.shared().tcRespring()
             }

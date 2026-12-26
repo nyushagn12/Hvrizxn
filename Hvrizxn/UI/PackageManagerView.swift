@@ -39,7 +39,7 @@ struct PackageManagerView: View {
             Group {
                 switch tab {
                 case .sources:
-                    SileoSourcesTab(tab: $tab)
+                    SileoSourcesTab()
                 case .packages:
                     SileoPackagesTab()
                 case .queue:

@@ -322,8 +322,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
     if ([trimmed hasPrefix:@"INJECT "]) {
         NSString *arg = [[trimmed substringFromIndex:7]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        NSArray *parts = [arg componentsSeparatedByString:@" "];
-        pid_t pid = (pid_t)atoi(parts[0].UTF8String);
+        NSArray<NSString *> *parts = [arg componentsSeparatedByString:@" "];
+        pid_t pid = (pid_t)atoi(parts.firstObject.UTF8String);
         if (pid <= 1) return @"ERR invalid pid";
         NSError *error = nil;
         BOOL ok;
@@ -344,13 +344,15 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSString *arg = [[trimmed substringFromIndex:9]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSString *path = TCVirtualFS.shared.safeModePath;
-        [[NSFileManager.defaultManager createDirectoryAtPath:
+        [NSFileManager.defaultManager createDirectoryAtPath:
             [path stringByDeletingLastPathComponent] withIntermediateDirectories:YES
-            attributes:nil error:nil] ;
+            attributes:nil error:nil];
         if ([arg isEqualToString:@"on"]) {
-            [@{@"*": @YES} writeToFile:path atomically:YES];
+            NSDictionary *enable = @{@"*": @YES};
+            [enable writeToFile:path atomically:YES];
         } else if ([arg isEqualToString:@"off"] || [arg isEqualToString:@"reset"]) {
-            [@{} writeToFile:path atomically:YES];
+            NSDictionary *disable = @{};
+            [disable writeToFile:path atomically:YES];
         } else {
             NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:path] ?: @{};
             return [NSString stringWithFormat:@"OK safe_mode=%@", state];

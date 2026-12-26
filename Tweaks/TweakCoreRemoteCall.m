@@ -6,6 +6,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <fcntl.h>
 
 // In-process RemoteCall compatibility runtime for translated Cyanide/RemoteCall
@@ -48,7 +49,7 @@ static uint64_t TCJSValueToUInt64(JSValue *value) {
         return d > 0 ? (uint64_t)d : 0;
     }
     if ([value isObject] && ![value isNull] && ![value isUndefined]) {
-        return (uint64_t)(uintptr_t)[value toObject];
+        return (uint64_t)(uintptr_t)(__bridge void *)[value toObject];
     }
     return 0;
 }

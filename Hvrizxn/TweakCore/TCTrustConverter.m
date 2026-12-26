@@ -300,7 +300,7 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
         if (error) *error = TCTrustError(12, @"truncated fat architecture table");
         return NO;
     }
-    typedef struct { uint32_t cputype, cpusubtype, align; uint32_t offset32, size32; uint64_t offset64, size64; __unsafe_unretained NSMutableData *slice; } TCFatSlice;
+    typedef struct { uint32_t cputype, cpusubtype, align; uint32_t offset32, size32; uint64_t offset64, size64; NSUInteger keepIndex; } TCFatSlice;
     TCFatSlice *slices = calloc(nfat, sizeof(TCFatSlice));
     NSMutableArray<NSMutableData *> *keepAlive = [NSMutableArray arrayWithCapacity:nfat];
     if (!slices) {
@@ -329,7 +329,7 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
         }
         NSMutableData *slice = [[NSMutableData alloc] initWithBytes:(const uint8_t *)mach.bytes + off
                                                               length:(NSUInteger)sz];
-        slices[i].slice = slice;
+        slices[i].keepIndex = keepAlive.count;
         [keepAlive addObject:slice];
     }
     BOOL modified = NO;
@@ -337,7 +337,7 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
         if (slices[i].cputype != CPU_TYPE_ARM64) continue;
         NSString *sliceIdent = [NSString stringWithFormat:@"%@.slice%u", identifier, i];
         NSError *sliceError = nil;
-        if (!TCSignThinData(slices[i].slice, sliceIdent, &sliceError)) {
+        if (!TCSignThinData(keepAlive[slices[i].keepIndex], sliceIdent, &sliceError)) {
             free(slices);
             if (error) *error = sliceError;
             return NO;
@@ -357,14 +357,15 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
         if (align == 0) align = 0x4000;
         cursor = TCPageAlign(cursor, align);
         [offsets addObject:@(cursor)];
+        NSMutableData *slice = keepAlive[slices[i].keepIndex];
         if (is64) {
             slices[i].offset64 = cursor;
-            slices[i].size64 = slices[i].slice.length;
+            slices[i].size64 = slice.length;
         } else {
             slices[i].offset32 = (uint32_t)cursor;
-            slices[i].size32 = (uint32_t)slices[i].slice.length;
+            slices[i].size32 = (uint32_t)slice.length;
         }
-        cursor += slices[i].slice.length;
+        cursor += slice.length;
     }
     NSMutableData *out = [NSMutableData dataWithLength:(NSUInteger)cursor];
     uint8_t *o = out.mutableBytes;
@@ -385,8 +386,9 @@ static BOOL TCSignFatData(NSMutableData *mach, NSString *identifier, NSError **e
             TCWriteBE32(e + 12, slices[i].size32);
             TCWriteBE32(e + 16, slices[i].align);
         }
-        [slices[i].slice getBytes:o + (is64 ? slices[i].offset64 : slices[i].offset32)
-                           length:slices[i].slice.length];
+        NSMutableData *slice = keepAlive[slices[i].keepIndex];
+        [slice getBytes:o + (is64 ? slices[i].offset64 : slices[i].offset32)
+                  length:slice.length];
     }
     [mach setData:out];
     free(slices);

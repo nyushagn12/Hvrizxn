@@ -58,3 +58,62 @@ jobs:
             rootfs/var/jb/Library/MobileSubstrate/DynamicLibraries/rewrite_test.dylib /tmp/fakeroot
           echo "after:"; otool -L /tmp/rewrite_test.dylib
           codesign --verify --verbose=4 /tmp/rewrite_test.dylib
+      - name: Inspect bundle codesign layout
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          rm -rf /tmp/Test.bundle && mkdir -p /tmp/Test.bundle
+          cat > /tmp/Test.bundle/Info.plist <<'PL'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.test.bundle</string><key>CFBundleExecutable</key><string>Test</string><key>CFBundlePackageType</key><string>BNDL</string><key>CFBundleVersion</key><string>1</string><key>NSPrincipalClass</key><string>NSObject</string></dict></plist>
+          PL
+          cat > /tmp/bundle_main.m <<'M'
+          #import <Foundation/Foundation.h>
+          @interface Test : NSObject @end
+          @implementation Test @end
+          M
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -isysroot "$SDK" \
+            -bundle -framework Foundation /tmp/bundle_main.m -o /tmp/Test.bundle/Test
+          codesign --force --sign - /tmp/Test.bundle 2>&1 || true
+          find /tmp/Test.bundle -maxdepth 3 -type f -print
+          codesign -dvvv /tmp/Test.bundle/Test 2>&1 || true
+          echo "--- CodeResources ---"
+          cat /tmp/Test.bundle/_CodeSignature/CodeResources 2>/dev/null || true
+          echo "--- special slot hashes ---"
+          python3 - <<'PY'
+          import struct, hashlib, re
+          data = open("/tmp/Test.bundle/Test","rb").read()
+          # find LC_CODE_SIGNATURE
+          ncmds = struct.unpack_from("<I", data, 16)[0]
+          off = 32
+          dataoff = datasize = 0
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<II", data, off)
+              if cmd == 0x1d:
+                  dataoff, datasize = struct.unpack_from("<II", data, off+8)
+              off += cmdsize
+          print("sig", dataoff, datasize)
+          sb = data[dataoff:dataoff+datasize]
+          magic, length, count = struct.unpack_from(">III", sb, 0)
+          print("super", hex(magic), length, count)
+          for i in range(count):
+              t, o = struct.unpack_from(">II", sb, 12+i*8)
+              print("blob", t, o, sb[o:o+4].hex())
+          # cd is first blob
+          t, o = struct.unpack_from(">II", sb, 12)
+          cd = sb[o:]
+          magic, cdlen, ver, flags, hashOff, identOff, nSpecial, nCode, codeLimit = struct.unpack_from(">IIIIIIIII", cd, 0)
+          hashSize, hashType, platform, pageSize = cd[36:40]
+          print("CD", hex(magic), cdlen, hex(ver), hex(flags), hashOff, identOff, nSpecial, nCode, codeLimit, hashSize, hashType, pageSize)
+          ident = cd[identOff:cd.find(b"\0", identOff)].decode()
+          print("ident", ident)
+          for j in range(1, nSpecial+1):
+            h = cd[hashOff - j*hashSize: hashOff - (j-1)*hashSize]
+            print("slot", -j, h.hex())
+          for name in ["Info.plist", "_CodeSignature/CodeResources"]:
+            try:
+              d = open("/tmp/Test.bundle/"+name,"rb").read()
+              print("sha256", name, hashlib.sha256(d).hexdigest())
+            except Exception as e: print(e)
+          PY

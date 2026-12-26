@@ -985,17 +985,41 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         if (error) *error = TCDebError(9, @"package is not installed");
         return NO;
     }
-    NSMutableArray *registry = [[self registeredTweaks] mutableCopy];
-    for (NSString *dylib in found[@"tweakPaths"] ?: @[]) {
-        [registry filterUsingPredicate:[NSPredicate predicateWithBlock:
-            ^BOOL(NSDictionary *e, NSDictionary *bindings) {
-                return ![e[@"path"] isEqualToString:dylib];
-            }]];
-    }
+    NSMutableArray *registry = [[self registeredTweaks] mutableCopy] ?: [NSMutableArray array];
+    [registry filterUsingPredicate:[NSPredicate predicateWithBlock:
+        ^BOOL(NSDictionary *e, NSDictionary *bindings) {
+            if ([e[@"package"] isEqualToString:packageID]) return NO;
+            return ![(found[@"tweakPaths"] ?: @[]) containsObject:e[@"path"]];
+        }]];
     [registry writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
-    for (NSString *rel in found[@"files"] ?: @[]) {
+    NSString *remotePlist = [TCVirtualFS.shared.rootPath
+        stringByAppendingPathComponent:@"Config/remotetweaks.plist"];
+    NSMutableArray *remoteRegistry = [[NSArray arrayWithContentsOfFile:remotePlist] mutableCopy];
+    if (remoteRegistry) {
+        [remoteRegistry filterUsingPredicate:[NSPredicate predicateWithBlock:
+            ^BOOL(NSDictionary *e, NSDictionary *bindings) {
+                return ![e[@"package"] isEqualToString:packageID];
+            }]];
+        [remoteRegistry writeToFile:remotePlist atomically:YES];
+    }
+    [fm removeItemAtPath:[TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"RemoteTweaks/%@", packageID]] error:nil];
+    NSArray<NSString *> *files = found[@"files"] ?: @[];
+    for (NSString *rel in files) {
         NSString *abs = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:rel];
         [fm removeItemAtPath:abs error:nil];
+    }
+    // Prune empty directories left behind inside the fakeroot.
+    NSString *rootfs = TCVirtualFS.shared.rootfsPath;
+    for (NSString *rel in files) {
+        NSString *dir = [[TCVirtualFS.shared.rootPath
+            stringByAppendingPathComponent:rel] stringByDeletingLastPathComponent];
+        while (dir.length > rootfs.length && [dir hasPrefix:rootfs]) {
+            NSArray *contents = [fm contentsOfDirectoryAtPath:dir error:nil];
+            if (contents.count != 0) break;
+            [fm removeItemAtPath:dir error:nil];
+            dir = [dir stringByDeletingLastPathComponent];
+        }
     }
     [installed removeObjectAtIndex:idx];
     [installed writeToFile:TCVirtualFS.shared.installedPlistPath atomically:YES];

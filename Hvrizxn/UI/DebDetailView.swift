@@ -126,6 +126,19 @@ struct PackageDetailView: View {
                 .font(.system(size: 13.5))
                 .foregroundStyle(SileoTheme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
+            let missing = model.missingDependencies(for: package)
+            if !missing.isEmpty {
+                HStack(alignment: .top, spacing: 7) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SileoTheme.red)
+                    Text("Unresolved dependencies: " + missing.joined(separator: ", "))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(SileoTheme.red.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 2)
+            }
         }
         .sileoCard(padding: 14, radius: 18)
     }

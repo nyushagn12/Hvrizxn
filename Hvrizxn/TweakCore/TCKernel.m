@@ -191,9 +191,11 @@ void TCKRWUnlock(void) {
         _bulkOpen = NO;
     }
     [self emit:@"[TweakCore] outer bulk session closed for Duo worker"];
+    TCKRWUnlock();
 }
 
 - (void)restoreBulkSessionAfterDuo {
+    TCKRWLock();
     if (self.ready && !_bulkOpen) {
         int begin = krw_kread_bulk_session_begin();
         if (begin == KRWStatusOK) {

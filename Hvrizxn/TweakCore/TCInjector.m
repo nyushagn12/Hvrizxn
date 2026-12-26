@@ -197,12 +197,14 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     if (!RCDuoWorkerIOConnect(&io, NULL, &operationError)) {
         if (error) *error = operationError;
         [kernel restoreBulkSessionAfterDuo];
+        TCKRWUnlock();
         return NO;
     }
     if (!krw_duo_attach_worker_io(&io, &operationError)) {
         if (!krw_duo_worker_io_quarantined()) RCDuoWorkerIOClose(&io);
         if (error) *error = operationError;
         [kernel restoreBulkSessionAfterDuo];
+        TCKRWUnlock();
         return NO;
     }
     __block BOOL started = NO;
@@ -222,6 +224,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         }
         if (error) *error = startError ?: TCInjectError(5, @"target executor session failed");
         [kernel restoreBulkSessionAfterDuo];
+        TCKRWUnlock();
         return NO;
     }
 
@@ -270,6 +273,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         RCDuoWorkerIOClose(&io);
     }
     [kernel restoreBulkSessionAfterDuo];
+    TCKRWUnlock();
     if (!any) {
         if (error) *error = operationError ?: TCInjectError(7, @"injection failed");
         return NO;
@@ -412,6 +416,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                 }
             }
             [TCKernel.shared restoreBulkSessionAfterDuo];
+            TCKRWUnlock();
         }
         if (respringed) {
             usleep(300000);

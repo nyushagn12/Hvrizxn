@@ -381,10 +381,45 @@ final class AppModel: ObservableObject {
 
     // MARK: - Queue
 
+    func missingDependencies(for pkg: TCDebPackage) -> [String] {
+        TCDeb.shared().missingDependencies(forPackage: pkg)
+    }
+
+    private func dependencyPackages(for pkg: TCDebPackage,
+                                    seen: inout Set<String>) -> [TCDebPackage] {
+        var result: [TCDebPackage] = []
+        let missing = missingDependencies(for: pkg)
+        for dep in missing {
+            let key = dep.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            let provider = packages.first { candidate in
+                if candidate.packageID.lowercased() == key { return true }
+                let provided = candidate.provides.lowercased()
+                    .split(whereSeparator: { $0 == "," || $0 == " " })
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                return provided.contains(key)
+            }
+            if let provider = provider, provider.packageID != pkg.packageID {
+                result.append(contentsOf: dependencyPackages(for: provider, seen: &seen))
+                if !isInstalled(provider) { result.append(provider) }
+            } else if !isInstalled(pkg) {
+                appendLog("Dependency note: \(dep) is not installed and no provider was found in current sources")
+            }
+        }
+        return result
+    }
+
     func enqueueInstall(_ pkg: TCDebPackage) {
         if isInstalled(pkg) {
             enqueueUninstall(pkg)
             return
+        }
+        var seen = Set<String>()
+        let dependencies = dependencyPackages(for: pkg, seen: &seen)
+        for dep in dependencies where !isInstalled(dep) {
+            queue.removeAll { $0.package.packageID == dep.packageID }
+            queue.append(QueueEntry(package: dep, action: .install))
         }
         queue.removeAll { $0.package.packageID == pkg.packageID }
         queue.append(QueueEntry(package: pkg, action: .install))

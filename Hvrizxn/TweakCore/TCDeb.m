@@ -724,6 +724,26 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
     [fm removeItemAtPath:staging error:nil];
     [fm removeItemAtPath:backup error:nil];
 
+    // Sign every Mach-O payload (dylibs, MH_BUNDLE preference executables,
+    // command-line tools) with the real ad-hoc signer, not only tweak dylibs.
+    for (NSString *rel in installedFiles) {
+        NSString *abs = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:rel];
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:abs];
+        NSData *magic = [fh readDataOfLength:4];
+        [fh closeFile];
+        if (magic.length < 4) continue;
+        const uint8_t *m = magic.bytes;
+        BOOL machO = (m[0] == 0xcf && m[1] == 0xfa && m[2] == 0xed && m[3] == 0xfe) ||
+                     (m[0] == 0xca && m[1] == 0xfe && m[2] == 0xba &&
+                      (m[3] == 0xbe || m[3] == 0xbf));
+        if (!machO) continue;
+        NSError *signError = nil;
+        if (!TCTrustConvertDylib(abs, &signError) && logBlock) {
+            logBlock([NSString stringWithFormat:@"Trust converter: %@: %@",
+                rel, signError.localizedDescription ?: @"ad-hoc signing failed"]);
+        }
+    }
+
     NSString *cacheDir = [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:@"Debs"];
     NSString *cached = [cacheDir stringByAppendingPathComponent:
         [NSString stringWithFormat:@"%@_%@.deb", pkg.packageID, pkg.version]];

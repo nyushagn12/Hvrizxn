@@ -38,6 +38,7 @@ static _Atomic BOOL gTCWatcherStarted = NO;
 static _Atomic BOOL gTCShuttingDown = NO;
 static _Atomic int gTCClientCount = 0;
 static time_t gTCWatcherStartTime = 0;
+static _Atomic pid_t gTCLastSpringBoardPID = 0;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -204,6 +205,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
         NSError *hookError = nil;
+        TCProcessInfo *sbNow = [TCProcess.shared processNamed:@"SpringBoard"];
+        if (sbNow) atomic_store(&gTCLastSpringBoardPID, sbNow.pid);
         if (![TCInjector.shared ensureSpringBoardHook:&hookError])
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
@@ -411,6 +414,43 @@ static void TCWatcherHandleClient(int client) {
     }
 }
 
+static void TCWatcherStartSpringBoardMonitor(void) {
+    dispatch_queue_t q = dispatch_queue_create("com.hvrizxn.tweakcore.monitor",
+                                               DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
+        0, 0, q);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+                              3 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{
+        @autoreleasepool {
+            if (!TCKernel.shared.ready) return;
+            pid_t known = atomic_load(&gTCLastSpringBoardPID);
+            TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+            if (!sb) return;
+            if (sb.pid == known) return;
+            if (known == 0) {
+                // First observation after watcher start: inject only if the
+                // caller already ran EXPLOIT, which set the hook once.
+                atomic_store(&gTCLastSpringBoardPID, sb.pid);
+                return;
+            }
+            atomic_store(&gTCLastSpringBoardPID, sb.pid);
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"SpringBoard respawned (pid=%d); re-injecting TweakCore hook", sb.pid]);
+            dispatch_async(gTCCommandQueue, ^{
+                @autoreleasepool {
+                    NSError *error = nil;
+                    if (![TCInjector.shared ensureSpringBoardHook:&error])
+                        TCTweakCoreWatcherLog([NSString stringWithFormat:
+                            @"SpringBoard re-injection failed: %@",
+                            error.localizedDescription ?: @"unknown"]);
+                }
+            });
+        }
+    });
+    dispatch_resume(timer);
+}
+
 static void *TCWatcherClientThread(void *arg) {
     int client = (int)(intptr_t)arg;
     atomic_fetch_add(&gTCClientCount, 1);
@@ -456,6 +496,7 @@ static void *TCWatcherClientThread(void *arg) {
     TCWatcherWriteState(@"listening");
     TCTweakCoreWatcherLog([NSString stringWithFormat:
         @"Watcher listening on 127.0.0.1:47211 pid=%d", getpid()]);
+    TCWatcherStartSpringBoardMonitor();
     while (!atomic_load(&gTCShuttingDown)) {
         @autoreleasepool {
             int client = accept(listener, NULL, NULL);
@@ -534,6 +575,9 @@ static void *TCWatcherClientThread(void *arg) {
 - (nullable NSString *)sendCommand:(NSString *)command error:(NSError **)error {
     int fd = TCWatcherConnect(error);
     if (fd < 0) return nil;
+    struct timeval tv = {.tv_sec = 180, .tv_usec = 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     NSString *line = [command stringByAppendingString:@"\n"];
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
     if (!TCWatcherSendAll(fd, data.bytes, data.length)) {

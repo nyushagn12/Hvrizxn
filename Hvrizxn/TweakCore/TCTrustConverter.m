@@ -175,12 +175,13 @@ static BOOL TCSignThinData(NSMutableData *mach, NSString *identifier, NSError **
         h->ncmds = ncmds + 1;
         h->sizeofcmds = sizeofcmds + (uint32_t)needed;
     }
-    uint64_t dataoff = existingDataoff ? existingDataoff : TCPageAlign(mach.length, 16);
+    uint64_t dataoff = existingDataoff ? existingDataoff : TCPageAlign(mach.length, 0x1000);
     if (dataoff > mach.length && existingDataoff) {
         if (error) *error = TCTrustError(8, @"invalid existing code signature offset");
         return NO;
     }
-    if (dataoff > mach.length) dataoff = mach.length;
+    // For a freshly added signature this zero-pads the final page so codeLimit
+    // is page aligned, matching Apple's signer layout.
     [mach setLength:(NSUInteger)dataoff];
     // Re-scan pointers after mutation.
     struct linkedit_data_command *sigCmd = NULL;
@@ -531,24 +532,7 @@ BOOL TCTrustVerifyDylib(NSString *path, NSError **error) {
     return NO;
 }
 
-NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path) {
-    NSData *mach = [NSData dataWithContentsOfFile:path options:0 error:nil];
-    if (!mach.length) return nil;
-    if (TCIsFatData(mach)) {
-        const uint8_t *b = mach.bytes;
-        BOOL is64 = b[3] == 0xbf;
-        uint32_t nfat = TCReadBE32(b + 4);
-        for (uint32_t i = 0; i < nfat; ++i) {
-            const uint8_t *e = b + 8 + (size_t)i * (is64 ? 32 : 20);
-            uint32_t cputype = TCReadBE32(e);
-            if (cputype != CPU_TYPE_ARM64) continue;
-            uint64_t off = is64 ? TCReadBE64(e + 8) : TCReadBE32(e + 8);
-            uint64_t sz = is64 ? TCReadBE64(e + 16) : TCReadBE32(e + 12);
-            (void)off; (void)sz;
-        }
-        return @{@"path": path ?: @"", @"fat": @YES, @"arm64": @YES,
-                 @"size": @(mach.length)};
-    }
+static NSDictionary<NSString *, id> *TCInspectThinData(NSData *mach, NSString *path) {
     if (mach.length < sizeof(struct mach_header_64)) return nil;
     const struct mach_header_64 *mh = mach.bytes;
     if (mh->magic != MH_MAGIC_64) return nil;
@@ -590,4 +574,31 @@ NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path) {
         @"codeSlots": @(nCodeSlots),
         @"size": @(mach.length),
     };
+}
+
+NSDictionary<NSString *, id> * _Nullable TCTrustInspectDylib(NSString *path) {
+    NSData *mach = [NSData dataWithContentsOfFile:path options:0 error:nil];
+    if (!mach.length) return nil;
+    if (!TCIsFatData(mach)) return TCInspectThinData(mach, path);
+    const uint8_t *b = mach.bytes;
+    BOOL is64 = b[3] == 0xbf;
+    uint32_t nfat = TCReadBE32(b + 4);
+    for (uint32_t i = 0; i < nfat; ++i) {
+        const uint8_t *e = b + 8 + (size_t)i * (is64 ? 32 : 20);
+        uint32_t cputype = TCReadBE32(e);
+        if (cputype != CPU_TYPE_ARM64) continue;
+        uint64_t off = is64 ? TCReadBE64(e + 8) : TCReadBE32(e + 8);
+        uint64_t sz = is64 ? TCReadBE64(e + 16) : TCReadBE32(e + 12);
+        if (off + sz > mach.length) break;
+        NSData *slice = [mach subdataWithRange:NSMakeRange((NSUInteger)off, (NSUInteger)sz)];
+        NSDictionary *inner = TCInspectThinData(slice, path);
+        if (inner) {
+            NSMutableDictionary *dict = [inner mutableCopy];
+            dict[@"fat"] = @YES;
+            dict[@"size"] = @(mach.length);
+            return dict;
+        }
+    }
+    return @{@"path": path ?: @"", @"fat": @YES, @"arm64": @YES,
+             @"signed": @NO, @"size": @(mach.length)};
 }

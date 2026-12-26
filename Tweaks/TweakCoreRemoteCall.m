@@ -62,11 +62,17 @@ static JSValue *TCUInt64ToJS(uint64_t v, JSContext *ctx) {
 }
 
 static SEL TCSELFromValue(JSValue *value) {
+    if ([value isString]) {
+        NSString *s = [[value toString] stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceCharacterSet] ?: @"";
+        if ([s hasPrefix:@"0x"] || [s hasPrefix:@"0X"]) {
+            uint64_t raw = strtoull(s.UTF8String, NULL, 16);
+            return raw >= 0x10000 ? (SEL)(uintptr_t)raw : NULL;
+        }
+        return s.length ? sel_registerName(s.UTF8String) : NULL;
+    }
     uint64_t raw = TCJSValueToUInt64(value);
     if (raw < 0x10000) return NULL;
-    // If the value is a string, treat it as a selector name; otherwise it is
-    // a real SEL pointer in this address space.
-    if ([value isString]) return sel_registerName([[value toString] UTF8String]);
     return (SEL)(uintptr_t)raw;
 }
 

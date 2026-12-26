@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *localPath;
 @property (nonatomic, strong) NSArray<NSString *> *tweakPaths;
 @property (nonatomic, strong) NSArray<NSString *> *installedFiles;
+@property (nonatomic, strong) NSArray<NSString *> *remoteScripts;
 @end
 
 FOUNDATION_EXPORT NSData * _Nullable TCGunzipData(NSData *data, NSError **error);

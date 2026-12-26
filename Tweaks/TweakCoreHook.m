@@ -78,6 +78,13 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
         if ([[NSFileManager defaultManager] fileExistsAtPath:prefsLoader])
             [list addObject:prefsLoader];
     }
+    if ([processName isEqualToString:@"SpringBoard"] ||
+        [processName isEqualToString:@"Preferences"]) {
+        NSString *remote = [root stringByAppendingPathComponent:
+            @"Shims/TweakCoreRemoteCall.dylib"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:remote])
+            [list addObject:remote];
+    }
     for (NSDictionary *entry in registry) {
         if (![entry isKindOfClass:NSDictionary.class]) continue;
         if (![entry[@"enabled"] boolValue]) continue;

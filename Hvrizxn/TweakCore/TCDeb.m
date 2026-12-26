@@ -583,6 +583,7 @@ static NSString *TCRelativePathFromDirectory(NSString *fromDir, NSString *toPath
         p.nativeTweakCore = [dict[@"native"] boolValue];
         p.tweakPaths = dict[@"tweakPaths"] ?: @[];
         p.installedFiles = dict[@"files"] ?: @[];
+        p.remoteScripts = dict[@"remoteScripts"] ?: @[];
         [out addObject:p];
     }
     return out;

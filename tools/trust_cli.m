@@ -11,7 +11,8 @@ int main(int argc, char **argv) {
         BOOL rewrite = strcmp(argv[1], "--rewrite") == 0;
         int start = rewrite ? 2 : 1;
         if (rewrite && argc < 5) { fprintf(stderr, "rewrite needs 3 args\n"); return 2; }
-        for (int i = start; i < argc; ++i) {
+        int end = rewrite ? 3 : argc;
+        for (int i = start; i < end; ++i) {
             NSString *path = [NSString stringWithUTF8String:argv[i]];
             if (rewrite) {
                 NSString *rel = [NSString stringWithUTF8String:argv[3]];

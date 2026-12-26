@@ -146,3 +146,18 @@ jobs:
           codesign --verify --verbose=4 "$TWEAK"
           echo "--- installed packages ---"
           ls -l "$ROOT/Config"
+      - name: Test own Hvrizxn repository package
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/anims.deb \
+            "https://raw.githubusercontent.com/nyushagn12/Hvrizxn-Repo/repo/debs/com.hvrizxn.anims_1.0.0_iphoneos-arm64.deb?v=$(date +%s)"
+          test "$(wc -c < /tmp/anims.deb | tr -d ' ')" -gt 4000
+          /tmp/deb_cli inspect /tmp/anims.deb
+          /tmp/deb_cli simulate /tmp/anims.deb
+          /tmp/deb_cli install /tmp/anims.deb
+          ROOT="$(/tmp/deb_cli install /tmp/anims.deb | sed -n 's/.*root=//p' | head -1)"
+          codesign --verify --verbose=4 \
+            "$ROOT/rootfs/var/jb/Library/MobileSubstrate/DynamicLibraries/com.hvrizxn.anims.dylib"
+          codesign --verify --verbose=4 \
+            "$ROOT/rootfs/var/jb/Library/PreferenceBundles/Anims.bundle/Anims"
+          test -f "$ROOT/rootfs/var/jb/Library/PreferenceLoader/Preferences/Anims.plist"

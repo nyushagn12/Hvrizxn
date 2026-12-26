@@ -635,7 +635,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
             @"com.hvrizxn.tweakcore", @"libcolorpicker", @"libcephei",
             @"com.opa334.ccsupport", @"openssh", @"uikittools", @"apt",
             @"libactivator", @"libstatusbar", @"applist", @"libbulletin"
-        ]]);
+        ]];
     });
     NSMutableSet<NSString *> *available = [NSMutableSet setWithSet:builtinDeps];
     NSArray<TCDebPackage *> *installed = [self installedPackages];

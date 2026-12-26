@@ -36,3 +36,25 @@ jobs:
           codesign -dvvv /tmp/tweak_test.dylib || true
           echo "--- otool -l LC_CODE_SIGNATURE ---"
           otool -l /tmp/tweak_test.dylib | grep -A4 LC_CODE_SIGNATURE || true
+          echo "--- dependency rewrite test ---"
+          mkdir -p /tmp/stub /tmp/fakeroot/rootfs/var/jb/usr/lib
+          cat > /tmp/stub/substrate.c <<'C'
+          int substrate_dummy(void) { return 1; }
+          C
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -dynamiclib -install_name /var/jb/usr/lib/libsubstrate.dylib \
+            /tmp/stub/substrate.c -o /tmp/stub/libsubstrate.dylib
+          cp /tmp/stub/libsubstrate.dylib /tmp/fakeroot/rootfs/var/jb/usr/lib/libsubstrate.dylib
+          cat > /tmp/rewrite_test.m <<'M'
+          #import <Foundation/Foundation.h>
+          extern int substrate_dummy(void);
+          __attribute__((constructor)) static void initRewriteTest(void) { (void)substrate_dummy(); }
+          M
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -dynamiclib -framework Foundation \
+            -L/tmp/stub -lsubstrate /tmp/rewrite_test.m -o /tmp/rewrite_test.dylib
+          echo "before:"; otool -L /tmp/rewrite_test.dylib
+          /tmp/trust_cli --rewrite /tmp/rewrite_test.dylib \
+            rootfs/var/jb/Library/MobileSubstrate/DynamicLibraries/rewrite_test.dylib /tmp/fakeroot
+          echo "after:"; otool -L /tmp/rewrite_test.dylib
+          codesign --verify --verbose=4 /tmp/rewrite_test.dylib

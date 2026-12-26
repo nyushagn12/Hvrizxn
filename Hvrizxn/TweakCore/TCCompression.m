@@ -1,11 +1,11 @@
 #import "TCCompression.h"
-#import <compression.h>
 #import <string.h>
 #import "Compression/xz/xz.h"
 #import "Compression/zstd/zstd.h"
 #import "Compression/bzip2/bzlib.h"
 #import "Compression/lz4/lz4frame.h"
 #import "Compression/lz4/lz4.h"
+#import "Compression/lzma/LzmaDec.h"
 
 FOUNDATION_EXPORT NSData * _Nullable TCGunzipData(NSData *data, NSError **error);
 
@@ -22,7 +22,12 @@ BOOL TCDataLooksLikeTar(NSData *data) {
 
 static NSData *TCXZDecompress(NSData *data, NSError **error) {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ xz_crc32_init(); });
+    dispatch_once(&once, ^{
+        xz_crc32_init();
+#ifdef XZ_USE_CRC64
+        xz_crc64_init();
+#endif
+    });
     struct xz_dec *state = xz_dec_init(XZ_DYNALLOC, 64U << 20);
     if (!state) {
         if (error) *error = TCCompError(10, @"xz decoder init failed");
@@ -48,7 +53,7 @@ static NSData *TCXZDecompress(NSData *data, NSError **error) {
             .out_pos = 0,
             .out_size = 1 << 20,
         };
-        ret = xz_dec_run(state, &buf);
+        ret = xz_dec_catrun(state, &buf, 1);
         if (buf.out_pos) [output appendBytes:out length:buf.out_pos];
         inPos = buf.in_pos;
         if (ret == XZ_OK && buf.out_pos == 0 && inPos == inSize) {
@@ -113,25 +118,98 @@ static NSData *TCZstdDecompress(NSData *data, NSError **error) {
     return output;
 }
 
-static NSData *TCLZMADecompress(NSData *data, NSError **error) {
-    size_t capacity = 4U << 20;
-    while (capacity <= (256U << 20)) {
-        uint8_t *out = malloc(capacity);
-        if (!out) break;
-        size_t result = compression_decode_buffer(out, capacity,
-            data.bytes, data.length, NULL, COMPRESSION_LZMA);
-        if (result > 0 && result <= capacity) {
-            NSData *resultData = [NSData dataWithBytes:out length:result];
-            free(out);
-            return resultData;
-        }
-        free(out);
-        capacity *= 2;
-    }
-    if (error) *error = TCCompError(30, @"legacy LZMA decode failed");
-    return nil;
-}
+static void *TCLzmaAlloc(const ISzAlloc *p, size_t size) { (void)p; return malloc(size); }
+static void TCLzmaFree(const ISzAlloc *p, void *address) { (void)p; free(address); }
 
+static NSData *TCLZMADecompress(NSData *data, NSError **error) {
+    if (data.length < 14) {
+        if (error) *error = TCCompError(30, @"legacy LZMA header is too short");
+        return nil;
+    }
+    const uint8_t *bytes = data.bytes;
+    uint8_t propsByte = bytes[0];
+    if (propsByte >= 9 * 5 * 5) {
+        // Some .lzma producers omit the 13-byte header and store raw LZMA with
+        // the standard lc=3 lp=0 pb=2 dictionary; try the alternative path.
+        if (error) *error = TCCompError(31, @"legacy LZMA properties byte is invalid");
+        return nil;
+    }
+    uint32_t dictSize = (uint32_t)bytes[1] | ((uint32_t)bytes[2] << 8) |
+                        ((uint32_t)bytes[3] << 16) | ((uint32_t)bytes[4] << 24);
+    uint64_t declaredSize = 0;
+    for (int i = 0; i < 8; ++i)
+        declaredSize |= (uint64_t)bytes[5 + i] << (8 * i);
+    BOOL knownSize = declaredSize != UINT64_MAX && declaredSize <= (256ULL << 20);
+
+    ISzAlloc alloc = { TCLzmaAlloc, TCLzmaFree };
+    CLzmaDec dec;
+    LzmaDec_Construct(&dec);
+    const Byte *props = bytes; // props byte + little-endian dictionary size
+    SRes res = LzmaDec_Allocate(&dec, props, 5, &alloc);
+    if (res != SZ_OK) {
+        if (error) *error = TCCompError(32,
+            [NSString stringWithFormat:@"legacy LZMA allocation failed (%d)", (int)res]);
+        return nil;
+    }
+    LzmaDec_Init(&dec);
+    const uint8_t *src = bytes + 13;
+    size_t srcLen = data.length - 13;
+    NSMutableData *output = [NSMutableData data];
+    if (knownSize) {
+        NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)declaredSize];
+        SizeT destLen = (SizeT)declaredSize;
+        SizeT inLen = (SizeT)srcLen;
+        ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
+        res = LzmaDec_DecodeToBuf(&dec, buf.mutableBytes, &destLen, src, &inLen,
+                                  LZMA_FINISH_END, &status);
+        if (res == SZ_OK && destLen == declaredSize) {
+            buf.length = (NSUInteger)destLen;
+        } else {
+            LzmaDec_Free(&dec, &alloc);
+            if (error) *error = TCCompError(33,
+                [NSString stringWithFormat:@"legacy LZMA decode failed (%d, status %d, out %lu/%llu)",
+                    (int)res, (int)status, (unsigned long)destLen,
+                    (unsigned long long)declaredSize]);
+            return nil;
+        }
+        LzmaDec_Free(&dec, &alloc);
+        return buf;
+    }
+    uint8_t *chunk = malloc(1 << 20);
+    if (!chunk) {
+        LzmaDec_Free(&dec, &alloc);
+        if (error) *error = TCCompError(34, @"legacy LZMA output allocation failed");
+        return nil;
+    }
+    SizeT inPos = 0;
+    BOOL finished = NO;
+    while (output.length < (256U << 20)) {
+        SizeT destLen = 1 << 20;
+        SizeT inLen = srcLen - inPos;
+        const Byte *inPtr = src + inPos;
+        ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
+        res = LzmaDec_DecodeToBuf(&dec, chunk, &destLen, inPtr, &inLen,
+                                  LZMA_FINISH_ANY, &status);
+        inPos += inLen;
+        if (destLen) [output appendBytes:chunk length:destLen];
+        if (res != SZ_OK) break;
+        if (status == LZMA_STATUS_FINISHED_WITH_MARK) { finished = YES; break; }
+        if (inLen == 0 && destLen == 0) break;
+        if (inPos >= srcLen && destLen == 0) {
+            finished = (status == LZMA_STATUS_FINISHED_WITH_MARK ||
+                        status == LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK);
+            break;
+        }
+    }
+    free(chunk);
+    LzmaDec_Free(&dec, &alloc);
+    if (res != SZ_OK || !finished || !output.length) {
+        if (error) *error = TCCompError(35,
+            [NSString stringWithFormat:@"legacy LZMA decode failed (%d)", (int)res]);
+        return nil;
+    }
+    return output;
+}
 
 NSString *TCArchiveCompressionName(NSData *data) {
     if (!data.length) return @"empty";
@@ -234,8 +312,12 @@ NSData *TCDecompressArchivePayload(NSData *data, NSError **error) {
         b[2] == 0x2f && b[3] == 0xfd)
         return TCZstdDecompress(data, error);
     if (TCDataLooksLikeTar(data)) return data;
-    if (data.length >= 3 && b[0] == 0x5d && b[1] == 0x00 && b[2] == 0x00)
-        return TCLZMADecompress(data, error);
+    if (data.length >= 14 && b[0] < 9 * 5 * 5) {
+        uint32_t dictSize = (uint32_t)b[1] | ((uint32_t)b[2] << 8) |
+                            ((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 24);
+        if (dictSize >= 4096 && dictSize <= (256U << 20))
+            return TCLZMADecompress(data, error);
+    }
     if (data.length >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h')
         return TCBzip2Decompress(data, error);
     if (data.length >= 4 && b[0] == 0x04 && b[1] == 0x22 &&

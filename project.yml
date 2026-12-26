@@ -47,6 +47,7 @@ targets:
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/zstd/common"
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/bzip2"
           - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/lz4"
+          - "$(SRCROOT)/Hvrizxn/TweakCore/Compression/lzma"
           - "$(SRCROOT)/Hvrizxn/Bridging"
         GCC_PREPROCESSOR_DEFINITIONS:
           - "$(inherited)"

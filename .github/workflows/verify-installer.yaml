@@ -1,0 +1,150 @@
+name: Verify installer end-to-end
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Hvrizxn/TweakCore/TCDeb.*"
+      - "Hvrizxn/TweakCore/TCCompression.*"
+      - "Hvrizxn/TweakCore/TCTrustConverter.*"
+      - "Hvrizxn/TweakCore/TCVirtualFS.*"
+      - "tools/deb_cli.m"
+      - "tools/deb_stub.m"
+      - ".github/workflows/verify-installer.yaml"
+jobs:
+  verify:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Build host installer CLI
+        run: |
+          set -euo pipefail
+          xcrun clang -fobjc-arc -O2 \
+            -I Hvrizxn/TweakCore \
+            -I Hvrizxn/TweakCore/Compression/xz \
+            -I Hvrizxn/TweakCore/Compression/zstd \
+            -I Hvrizxn/TweakCore/Compression/zstd/common \
+            -I Hvrizxn/TweakCore/Compression/bzip2 \
+            -I Hvrizxn/TweakCore/Compression/lz4 \
+            -I Hvrizxn/TweakCore/Compression/lzma \
+            -DXZ_USE_CRC64=1 -DXZ_USE_SHA256=1 -DXZ_DEC_ANY_CHECK=1 \
+            -DXZ_DEC_CONCATENATED=1 -DXZ_DEC_X86=1 -DXZ_DEC_ARM=1 \
+            -DXZ_DEC_ARMTHUMB=1 -DXZ_DEC_ARM64=1 -DXZ_DEC_RISCV=1 \
+            -DXZ_DEC_POWERPC=1 -DXZ_DEC_IA64=1 -DXZ_DEC_SPARC=1 \
+            Hvrizxn/TweakCore/TCDeb.m \
+            Hvrizxn/TweakCore/TCVirtualFS.m \
+            Hvrizxn/TweakCore/TCCompression.m \
+            Hvrizxn/TweakCore/TCTrustConverter.m \
+            tools/deb_cli.m tools/deb_stub.m \
+            Hvrizxn/TweakCore/Compression/xz/*.c \
+            Hvrizxn/TweakCore/Compression/zstd/common/*.c \
+            Hvrizxn/TweakCore/Compression/zstd/decompress/*.c \
+            Hvrizxn/TweakCore/Compression/bzip2/{blocksort,huffman,crctable,randtable,compress,decompress,bzlib}.c \
+            Hvrizxn/TweakCore/Compression/lz4/{lz4,lz4frame,xxhash}.c \
+            Hvrizxn/TweakCore/Compression/lzma/LzmaDec.c \
+            -framework Foundation -lz -o /tmp/deb_cli
+      - name: Build package payload and compressed debs
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          mkdir -p /tmp/payload/var/jb/Library/MobileSubstrate/DynamicLibraries
+          mkdir -p /tmp/payload/var/jb/Library/PreferenceLoader/Preferences
+          cat > /tmp/substrate.c <<'C'
+          int substrate_dummy(void) { return 1; }
+          C
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -dynamiclib -install_name /var/jb/usr/lib/libsubstrate.dylib \
+            /tmp/substrate.c -o /tmp/libsubstrate.dylib
+          cat > /tmp/tweak.m <<'M'
+          #import <Foundation/Foundation.h>
+          extern int substrate_dummy(void);
+          __attribute__((constructor)) static void tweakInit(void) { (void)substrate_dummy(); }
+          M
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 \
+            -isysroot "$SDK" -dynamiclib -framework Foundation \
+            -L/tmp -lsubstrate /tmp/tweak.m \
+            -o /tmp/payload/var/jb/Library/MobileSubstrate/DynamicLibraries/com.test.tweak.dylib
+          cat > /tmp/payload/var/jb/Library/MobileSubstrate/DynamicLibraries/com.test.tweak.plist <<'PL'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>Filter</key><dict><key>Bundles</key><array><string>com.apple.springboard</string></array></dict></dict></plist>
+          PL
+          cat > /tmp/payload/var/jb/Library/PreferenceLoader/Preferences/Test.plist <<'PL'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>title</key><string>Test</string></dict></plist>
+          PL
+          python3 - <<'PY'
+          import os, tarfile, io, gzip, bz2, lzma, struct, shutil
+          root = "/tmp/payload"
+          control = b"""Package: com.test.tweak
+          Name: Test Tweak
+          Version: 1.0.0
+          Architecture: iphoneos-arm64
+          Description: End-to-end installer test
+          Maintainer: Test
+          Section: Tweaks
+          Depends: firmware (>= 17.0), mobilesubstrate
+          X-TweakCore-Icon: puzzlepiece.extension.fill
+          """
+          def tar_bytes():
+              bio = io.BytesIO()
+              with tarfile.open(fileobj=bio, mode="w") as tf:
+                  for base, dirs, files in os.walk(root):
+                      for f in files:
+                          full = os.path.join(base, f)
+                          rel = os.path.relpath(full, root)
+                          tf.add(full, arcname="./" + rel)
+              return bio.getvalue()
+          t = tar_bytes()
+          def ar_deb(name, data_name, data, comp):
+              cdir = "/tmp/controlbuild"
+              shutil.rmtree(cdir, ignore_errors=True)
+              os.makedirs(cdir)
+              open(os.path.join(cdir, "control"), "wb").write(control)
+              bio = io.BytesIO()
+              with tarfile.open(fileobj=bio, mode="w") as tf:
+                  tf.add(os.path.join(cdir, "control"), arcname="./control")
+              ctar = bio.getvalue()
+              if comp == "gz":
+                  ctar = gzip.compress(ctar, mtime=0)
+              else:
+                  ctar = gzip.compress(ctar, mtime=0)
+              cname = "control.tar.gz"
+              if comp == "gz": data_c = gzip.compress(data, mtime=0)
+              elif comp == "bz2": data_c = bz2.compress(data)
+              elif comp == "xz": data_c = lzma.compress(data, format=lzma.FORMAT_XZ)
+              elif comp == "lzma": data_c = lzma.compress(data, format=lzma.FORMAT_ALONE)
+              else: raise SystemExit("bad comp")
+              out = bytearray(b"!<arch>\n")
+              for n, payload in [("debian-binary", b"2.0\n"), (cname, ctar), (data_name, data_c)]:
+                  hdr = f"{n:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(payload):<10}`\n".encode()
+                  out += hdr + payload
+                  if len(payload) % 2: out += b"\n"
+              open(f"/tmp/test_{comp}.deb", "wb").write(out)
+          ar_deb("Test", "data.tar.gz", t, "gz")
+          ar_deb("Test", "data.tar.bz2", t, "bz2")
+          ar_deb("Test", "data.tar.xz", t, "xz")
+          ar_deb("Test", "data.tar.lzma", t, "lzma")
+          print("built test debs")
+          PY
+      - name: Run installer tests
+        run: |
+          set -euo pipefail
+          /tmp/deb_cli inspect /tmp/test_gz.deb /tmp/test_bz2.deb /tmp/test_xz.deb /tmp/test_lzma.deb
+          /tmp/deb_cli simulate /tmp/test_gz.deb /tmp/test_bz2.deb /tmp/test_xz.deb /tmp/test_lzma.deb
+          /tmp/deb_cli install /tmp/test_lzma.deb
+          ROOT="$(/tmp/deb_cli install /tmp/test_xz.deb | tee /tmp/install_out.txt | sed -n 's/.*root=//p' | head -1)"
+          echo "root=$ROOT"
+          cat /tmp/install_out.txt
+          TWEAK="$ROOT/rootfs/var/jb/Library/MobileSubstrate/DynamicLibraries/com.test.tweak.dylib"
+          echo "--- rewritten dependency ---"
+          otool -L "$TWEAK"
+          otool -L "$TWEAK" | grep -q "@loader_path/../../../usr/lib/libsubstrate.dylib"
+          codesign --verify --verbose=4 "$TWEAK"
+          SUBSTRATE="$ROOT/rootfs/var/jb/usr/lib/libsubstrate.dylib"
+          test -f "$SUBSTRATE"
+          echo "--- installed packages ---"
+          ls -l "$ROOT/Config"

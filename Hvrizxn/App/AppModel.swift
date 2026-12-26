@@ -382,7 +382,7 @@ final class AppModel: ObservableObject {
     // MARK: - Queue
 
     func missingDependencies(for pkg: TCDebPackage) -> [String] {
-        TCDeb.shared().missingDependencies(forPackage: pkg)
+        TCDeb.shared().missingDependencies(for: pkg)
     }
 
     private func dependencyPackages(for pkg: TCDebPackage,

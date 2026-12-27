@@ -121,9 +121,23 @@ final class AppModel: ObservableObject {
                 _ = watcher.tcSend(command)
             }
         }
-        let name = clamped == 0 ? "AdvancedExec (experimental)"
-            : clamped == 1 ? "FastExec (experimental)" : "Terminus classic"
+        let name = clamped == 0 ? "AdvancedExec (real root attempt)"
+            : clamped == 1 ? "FastExec (mobile + fake root)" : "Terminus classic"
         appendLog("Backend: \(name)")
+    }
+
+    func refreshBackendDiagnostics() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watcher = TCWatcher.shared()
+            guard watcher.tcEnsureRunning() else { return }
+            let root = watcher.tcSend("ROOTSTATUS") ?? ""
+            let stats = watcher.tcSend("FASTSTATS") ?? ""
+            let combined = [root, stats].filter { !$0.isEmpty }.joined(separator: "\n")
+            DispatchQueue.main.async {
+                self.diagnosticText = combined
+                self.appendLog("Diagnostics refreshed")
+            }
+        }
     }
 
     func refreshWatcherLogs() {
@@ -156,6 +170,66 @@ final class AppModel: ObservableObject {
 
     func isInstalled(_ pkg: TCDebPackage) -> Bool {
         installed.contains { $0.packageID == pkg.packageID }
+    }
+
+    func installedPackage(for pkg: TCDebPackage) -> TCDebPackage? {
+        installed.first { $0.packageID == pkg.packageID }
+    }
+
+    /// Compares Debian-style versions (epoch:upstream-revision) without
+    /// external tools. Good enough for queue/upgrade decisions in Sileo.
+    nonisolated static func versionIsNewer(_ candidate: String, than current: String) -> Bool {
+        func normalize(_ raw: String) -> (epoch: Int, upstream: String, revision: String) {
+            var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            var epoch = 0
+            if let colon = text.firstIndex(of: ":") {
+                epoch = Int(text[..<colon]) ?? 0
+                text = String(text[text.index(after: colon)...])
+            }
+            let revision: String
+            if let dash = text.lastIndex(of: "-") {
+                revision = String(text[text.index(after: dash)...])
+                text = String(text[..<dash])
+            } else {
+                revision = "0"
+            }
+            return (epoch, text, revision)
+        }
+        func order(_ a: String, _ b: String) -> Int {
+            let lhs = a.lowercased().map { character -> String in
+                if character.isNumber { return String(character) }
+                if ("a"..."z").contains(character) { return String(character) }
+                if character == "~" { return "~" }
+                return ""
+            }.joined()
+            let rhs = b.lowercased().map { character -> String in
+                if character.isNumber { return String(character) }
+                if ("a"..."z").contains(character) { return String(character) }
+                if character == "~" { return "~" }
+                return ""
+            }.joined()
+            let lParts = lhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+            let rParts = rhs.split(whereSeparator: { !$0.isNumber }).map { Int($0) ?? 0 }
+            let count = max(lParts.count, rParts.count)
+            for i in 0..<count {
+                let lv = i < lParts.count ? lParts[i] : 0
+                let rv = i < rParts.count ? rParts[i] : 0
+                if lv != rv { return lv > rv ? 1 : -1 }
+            }
+            if lhs == rhs { return 0 }
+            return lhs > rhs ? 1 : -1
+        }
+        let a = normalize(candidate)
+        let b = normalize(current)
+        if a.epoch != b.epoch { return a.epoch > b.epoch }
+        let upstream = order(a.upstream, b.upstream)
+        if upstream != 0 { return upstream > 0 }
+        return order(a.revision, b.revision) > 0
+    }
+
+    func isUpgradeAvailable(_ pkg: TCDebPackage) -> Bool {
+        guard let local = installedPackage(for: pkg) else { return false }
+        return Self.versionIsNewer(pkg.version, than: local.version)
     }
 
     func appendLog(_ line: String) {
@@ -483,7 +557,7 @@ final class AppModel: ObservableObject {
     }
 
     func enqueueInstall(_ pkg: TCDebPackage) {
-        if isInstalled(pkg) {
+        if isInstalled(pkg) && !isUpgradeAvailable(pkg) {
             enqueueUninstall(pkg)
             return
         }

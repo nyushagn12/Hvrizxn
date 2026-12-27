@@ -26,6 +26,8 @@ struct PackageDetailView: View {
     @State private var showSimulation = false
 
     private var installed: Bool { model.isInstalled(package) }
+    private var upgradeAvailable: Bool { model.isUpgradeAvailable(package) }
+    private var installedVersion: String? { model.installedPackage(for: package)?.version }
     private var queuedEntry: QueueEntry? {
         model.queue.first { $0.package.packageID == package.packageID }
     }
@@ -105,12 +107,14 @@ struct PackageDetailView: View {
                 }
                 if installed {
                     HStack(spacing: 4) {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: upgradeAvailable ? "arrow.up.circle.fill" : "checkmark.circle.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(SileoTheme.green)
-                        Text("Installed")
+                            .foregroundStyle(upgradeAvailable ? SileoTheme.accent : SileoTheme.green)
+                        Text(upgradeAvailable
+                             ? "Installed \(installedVersion ?? "?") · update available"
+                             : "Installed")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(SileoTheme.green)
+                            .foregroundStyle(upgradeAvailable ? SileoTheme.accent : SileoTheme.green)
                     }
                 }
             }
@@ -190,7 +194,28 @@ struct PackageDetailView: View {
                 .sileoCard(padding: 10, radius: 14)
             }
 
-            if installed {
+            if installed && upgradeAvailable {
+                if let entry = queuedEntry, entry.action == .install {
+                    actionButton(title: entry.failed ? "Retry Upgrade in Queue" : "Upgrade Queued",
+                                 icon: entry.failed ? "arrow.clockwise" : "clock.fill",
+                                 colors: [SileoTheme.accent.opacity(0.7), SileoTheme.accentBlue.opacity(0.7)],
+                                 disabled: !entry.failed) {
+                        model.enqueueInstall(package)
+                    }
+                } else {
+                    actionButton(title: "Upgrade to \(package.version)",
+                                 icon: "arrow.up.circle.fill",
+                                 colors: [SileoTheme.accent, SileoTheme.accentBlue],
+                                 disabled: false) {
+                        model.enqueueInstall(package)
+                    }
+                    actionButton(title: "Uninstall", icon: "trash.fill",
+                                 colors: [SileoTheme.red, Color(red: 0.78, green: 0.16, blue: 0.28)],
+                                 disabled: false) {
+                        model.enqueueUninstall(package)
+                    }
+                }
+            } else if installed {
                 if let entry = queuedEntry, entry.action == .uninstall {
                     actionButton(title: "Queued for Uninstall", icon: "clock.fill",
                                  colors: [Color.gray.opacity(0.65), Color.gray.opacity(0.45)],

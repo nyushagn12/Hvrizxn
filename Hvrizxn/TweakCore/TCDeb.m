@@ -1,10 +1,12 @@
 #import "TCDeb.h"
+#import "TCFastExec.h"
 #import "TCCompression.h"
 #import "TCVirtualFS.h"
 #import "TCTrustConverter.h"
 #import "TCInjector.h"
 #import <spawn.h>
 #import <sys/stat.h>
+#include <pthread.h>
 #import <sys/wait.h>
 #import <zlib.h>
 #import <string.h>
@@ -289,7 +291,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
             length:MIN(data.length, (NSUInteger)24)
             encoding:NSISOLatin1StringEncoding] ?: @"";
         preview = [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        if (error) *error = TCDebError(1, ([NSString stringWithFormat:
+        if (error) *error = TCDebError(1, [NSString stringWithFormat:
             @"not an ar/deb archive (size=%lu, magic=%@)",
             (unsigned long)data.length, preview]));
         return nil;
@@ -654,10 +656,42 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
     return missing;
 }
 
+static NSArray<NSDictionary *> *gTCCachedTweaks;
+static double gTCCachedTweaksMtime;
+static pthread_mutex_t gTCTweaksCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
+- (void)invalidateTweaksCache {
+    pthread_mutex_lock(&gTCTweaksCacheLock);
+    gTCCachedTweaks = nil;
+    gTCCachedTweaksMtime = 0;
+    pthread_mutex_unlock(&gTCTweaksCacheLock);
+}
+
 - (NSArray<NSDictionary *> *)registeredTweaks {
-    NSArray *raw = [NSArray arrayWithContentsOfFile:
-        TCVirtualFS.shared.tweakRegistryPath];
-    return [raw isKindOfClass:NSArray.class] ? raw : @[];
+    NSString *path = TCVirtualFS.shared.tweakRegistryPath;
+    struct stat st = {0};
+    double mtime = stat(path.fileSystemRepresentation, &st) == 0
+        ? st.st_mtimespec.tv_sec + st.st_mtimespec.tv_nsec / 1e9 : 0;
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCTweaksCacheLock);
+        if (gTCCachedTweaks && mtime != 0 && mtime == gTCCachedTweaksMtime) {
+            NSArray *cached = gTCCachedTweaks;
+            pthread_mutex_unlock(&gTCTweaksCacheLock);
+            [TCFastExecRecordMetric(@"tweaks.cache.hit", 1)];
+            return cached;
+        }
+        pthread_mutex_unlock(&gTCTweaksCacheLock);
+    }
+    NSArray *raw = [NSArray arrayWithContentsOfFile:path];
+    NSArray *result = [raw isKindOfClass:NSArray.class] ? raw : @[];
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCTweaksCacheLock);
+        gTCCachedTweaks = [result copy];
+        gTCCachedTweaksMtime = mtime;
+        pthread_mutex_unlock(&gTCTweaksCacheLock);
+        [TCFastExecRecordMetric(@"tweaks.cache.miss", 1)];
+    }
+    return result;
 }
 
 - (BOOL)setTweak:(NSString *)path enabled:(BOOL)enabled {
@@ -668,7 +702,9 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         if ([tweaks[i][@"path"] isEqualToString:path])
             tweaks[i][@"enabled"] = @(enabled);
     }
-    return [tweaks writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
+    BOOL wrote = [tweaks writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
+    if (wrote) [self invalidateTweaksCache];
+    return wrote;
 }
 
 - (BOOL)mergeStaging:(NSString *)staging intoRoot:(NSString *)root
@@ -874,6 +910,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         if (!updated) [registry addObject:entry];
     }
     [registry writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
+    [self invalidateTweaksCache];
 
     // Import Cyanide/RemoteCall JavaScript tweaks into TweakCore's RemoteTweaks
     // directory so the runtime can execute translated remote-call payloads.
@@ -973,7 +1010,8 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
 - (BOOL)uninstallPackageWithID:(NSString *)packageID error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray *installed = [[NSArray arrayWithContentsOfFile:
-        TCVirtualFS.shared.installedPlistPath] mutableCopy];
+        TCVirtualFS.shared.installedPlistPath] mutableCopy]
+        ?: [NSMutableArray array];
     NSDictionary *found = nil;
     NSUInteger idx = NSNotFound;
     for (NSUInteger i = 0; i < installed.count; ++i) {
@@ -992,6 +1030,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
             return ![(found[@"tweakPaths"] ?: @[]) containsObject:e[@"path"]];
         }]];
     [registry writeToFile:TCVirtualFS.shared.tweakRegistryPath atomically:YES];
+    [self invalidateTweaksCache];
     NSString *remotePlist = [TCVirtualFS.shared.rootPath
         stringByAppendingPathComponent:@"Config/remotetweaks.plist"];
     NSMutableArray *remoteRegistry = [[NSArray arrayWithContentsOfFile:remotePlist] mutableCopy];

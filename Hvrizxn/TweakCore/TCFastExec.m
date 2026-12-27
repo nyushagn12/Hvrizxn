@@ -1,12 +1,16 @@
 #import "TCFastExec.h"
 #import "TCVirtualFS.h"
 #import <stdatomic.h>
+#import <pthread.h>
 
-static const NSInteger kTCBackendAdvanced = 0;
-static const NSInteger kTCBackendFast = 1;
-static const NSInteger kTCBackendTerminus = 2;
-static _Atomic NSInteger gTCBackend = kTCBackendAdvanced;
+static const NSInteger kTCBackendAdvanced = TCFastExecBackendAdvanced;
+static const NSInteger kTCBackendFast = TCFastExecBackendFast;
+static const NSInteger kTCBackendTerminus = TCFastExecBackendTerminus;
+static _Atomic NSInteger gTCBackend = TCFastExecBackendAdvanced;
 static _Atomic BOOL gTCBackendLoaded = NO;
+
+static pthread_mutex_t gTCMetricsLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSNumber *> *gTCMetrics;
 
 static NSString *TCFastExecConfigPath(void) {
     return [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
@@ -68,4 +72,57 @@ NSString *TCFastExecBackendName(void) {
     if (index == 0) return @"AdvancedExec";
     if (index == 1) return @"FastExec";
     return @"Terminus";
+}
+
+void TCFastExecRecordMetric(NSString *key, double amount) {
+    if (!key.length) return;
+    pthread_mutex_lock(&gTCMetricsLock);
+    if (!gTCMetrics) gTCMetrics = [NSMutableDictionary dictionary];
+    NSNumber *old = gTCMetrics[key] ?: @0;
+    gTCMetrics[key] = @(old.doubleValue + amount);
+    pthread_mutex_unlock(&gTCMetricsLock);
+}
+
+NSDictionary<NSString *, NSNumber *> *TCFastExecMetrics(void) {
+    pthread_mutex_lock(&gTCMetricsLock);
+    NSDictionary *copy = gTCMetrics ? [gTCMetrics copy] : @{};
+    pthread_mutex_unlock(&gTCMetricsLock);
+    return copy;
+}
+
+void TCFastExecResetMetrics(void) {
+    pthread_mutex_lock(&gTCMetricsLock);
+    gTCMetrics = [NSMutableDictionary dictionary];
+    pthread_mutex_unlock(&gTCMetricsLock);
+}
+
+NSString *TCFastExecMetricsSummary(void) {
+    NSDictionary<NSString *, NSNumber *> *m = TCFastExecMetrics();
+    NSMutableString *out = [NSMutableString stringWithFormat:@"backend=%@\n",
+        TCFastExecBackendName()];
+    NSArray<NSString *> *keys = [[m allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    if (!keys.count) [out appendString:@"(no metrics recorded yet)\n"];
+    for (NSString *key in keys)
+        [out appendFormat:@"%@=%g\n", key, m[key].doubleValue];
+    return out;
+}
+
+double TCFastExecProcessCacheTTL(void) {
+    switch (TCFastExecBackendIndex()) {
+        case kTCBackendAdvanced: return 0.60;
+        case kTCBackendFast: return 0.75;
+        default: return 0.0; // classic: no process cache
+    }
+}
+
+double TCFastExecMetadataCacheTTL(void) {
+    switch (TCFastExecBackendIndex()) {
+        case kTCBackendAdvanced: return 3.0;
+        case kTCBackendFast: return 5.0;
+        default: return 0.0;
+    }
+}
+
+BOOL TCFastExecSkipsSimulation(void) {
+    return TCFastExecIsEnabled();
 }

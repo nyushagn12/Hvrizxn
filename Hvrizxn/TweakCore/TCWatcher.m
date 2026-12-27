@@ -42,8 +42,11 @@ static _Atomic int gTCClientCount = 0;
 static time_t gTCWatcherStartTime = 0;
 static _Atomic pid_t gTCLastSpringBoardPID = 0;
 static BOOL TCWatcherSafeModeEnabled(void);
+static void TCWatcherPrepareRootEnvironmentIfNeeded(void);
 static _Atomic BOOL gTCSelfSandboxPatched = NO;
 static _Atomic BOOL gTCRootEnvPrepared = NO;
+static _Atomic BOOL gTCRealRootReady = NO;
+static _Atomic BOOL gTCRealRootAttempted = NO;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -178,36 +181,41 @@ static NSString *TCWatcherStatusLine(void) {
 }
 
 static void TCWatcherEscapeSelfSandbox(void) {
-    if (atomic_exchange(&gTCSelfSandboxPatched, YES)) return;
-    NSError *error = nil;
-    if (TCSandboxEscapeSelf(&error)) {
-        TCTweakCoreWatcherLog(@"Sandbox self-escape active (root read/write)");
-    } else {
-        TCTweakCoreWatcherLog([NSString stringWithFormat:
-            @"Sandbox self-escape unavailable: %@",
-            error.localizedDescription ?: @"unknown"]);
-    }
-    if (TCAdvancedExecIsEnabled()) {
-        NSError *rootError = nil;
-        if (TCAdvancedExecPrepareRootEnvironment(&rootError)) {
-            atomic_store(&gTCRootEnvPrepared, YES);
-            TCTweakCoreWatcherLog(@"AdvancedExec root environment ready (/var/jb)");
+    if (!atomic_load(&gTCSelfSandboxPatched)) {
+        NSError *error = nil;
+        if (TCSandboxEscapeSelf(&error)) {
+            atomic_store(&gTCSelfSandboxPatched, YES);
+            TCTweakCoreWatcherLog(@"Sandbox self-escape active (root read/write)");
         } else {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"AdvancedExec root environment: %@",
-                rootError.localizedDescription ?: @"unavailable"]);
+                @"Sandbox self-escape unavailable: %@",
+                error.localizedDescription ?: @"unknown"]);
         }
     }
+    if (TCAdvancedExecIsEnabled()) TCWatcherPrepareRootEnvironmentIfNeeded();
 }
 
 static void TCWatcherPrepareRootEnvironmentIfNeeded(void) {
     if (!TCAdvancedExecIsEnabled()) return;
-    if (atomic_exchange(&gTCRootEnvPrepared, YES)) return;
+    if (!atomic_load(&gTCRealRootReady) && !atomic_load(&gTCRealRootAttempted)) {
+        atomic_store(&gTCRealRootAttempted, YES);
+        NSError *rootError = nil;
+        if (TCAdvancedExecAttemptRealRoot(&rootError)) {
+            atomic_store(&gTCRealRootReady, YES);
+            TCTweakCoreWatcherLog(@"AdvancedExec real root acquired (uid=0)");
+        } else {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"AdvancedExec real root unavailable (%@): %@",
+                TCAdvancedExecRootChainMode(),
+                rootError.localizedDescription ?: @"unknown"]);
+        }
+    }
+    if (atomic_load(&gTCRootEnvPrepared)) return;
     NSError *rootError = nil;
     if (TCAdvancedExecPrepareRootEnvironment(&rootError)) {
+        atomic_store(&gTCRootEnvPrepared, YES);
         TCTweakCoreWatcherLog(@"AdvancedExec root environment ready (/var/jb)");
     } else {
-        atomic_store(&gTCRootEnvPrepared, NO);
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"AdvancedExec root environment: %@",
             rootError.localizedDescription ?: @"unavailable"]);
@@ -256,6 +264,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                  [arg caseInsensitiveCompare:@"FASTEXEC"] == NSOrderedSame) index = 1;
         TCFastExecSetBackendIndex(index);
         if (index == 0) {
+            atomic_store(&gTCRealRootAttempted, NO);
+            atomic_store(&gTCRealRootReady, NO);
             if (!atomic_load(&gTCSelfSandboxPatched)) TCWatcherEscapeSelfSandbox();
             TCWatcherPrepareRootEnvironmentIfNeeded();
         }
@@ -284,6 +294,8 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
         if (prefs) [out appendFormat:@"preferences_pid=%d uid=%u\n", prefs.pid, prefs.uid];
         else [out appendString:@"preferences_pid=missing\n"];
+        [out appendFormat:@"root_status:\n%@", TCAdvancedExecRootEnvironmentStatus()];
+        [out appendFormat:@"metrics:\n%@", TCFastExecMetricsSummary()];
         for (NSString *shim in @[@"TweakCorePathShim.dylib", @"TweakCoreCompat.dylib",
                                  @"TweakCoreHook.dylib", @"TweakCorePrefsLoader.dylib",
                                  @"TweakCoreRemoteCall.dylib"]) {
@@ -293,6 +305,16 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 [NSFileManager.defaultManager fileExistsAtPath:sp] ? 1 : 0];
         }
         return out;
+    }
+    if ([trimmed isEqualToString:@"FASTSTATS"]) {
+        return [NSString stringWithFormat:@"OK\n%@", TCFastExecMetricsSummary()];
+    }
+    if ([trimmed isEqualToString:@"ROOTSTATUS"]) {
+        TCWatcherPrepareRootEnvironmentIfNeeded();
+        return [NSString stringWithFormat:@"OK fixed=%d real_root=%d\n%@",
+            atomic_load(&gTCRootEnvPrepared) ? 1 : 0,
+            atomic_load(&gTCRealRootReady) ? 1 : 0,
+            TCAdvancedExecRootEnvironmentStatus()];
     }
     if ([trimmed isEqualToString:@"CLEARLOG"]) {
         [@" " writeToFile:gTCWatcherLogPath atomically:YES
@@ -600,6 +622,8 @@ static void TCWatcherStartSpringBoardMonitor(void) {
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
             if (!TCKernel.shared.ready) return;
+            if (TCAdvancedExecIsEnabled() && !atomic_load(&gTCRootEnvPrepared))
+                TCWatcherPrepareRootEnvironmentIfNeeded();
             if (TCWatcherSafeModeEnabled()) return;
             pid_t known = atomic_load(&gTCLastSpringBoardPID);
             TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];

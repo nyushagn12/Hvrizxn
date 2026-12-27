@@ -47,6 +47,7 @@ typedef struct {
 static NSArray<TCProcessInfo *> *gTCProcCache;
 static CFAbsoluteTime gTCProcCacheTime;
 static NSMutableDictionary<NSNumber *, NSDictionary<NSString *, NSString *> *> *gTCMetaCache;
+static NSMutableDictionary<NSNumber *, NSNumber *> *gTCMetaCacheTimes;
 static pthread_mutex_t gTCProcCacheLock = PTHREAD_MUTEX_INITIALIZER;
 
 @implementation TCProcess
@@ -124,30 +125,44 @@ static pthread_mutex_t gTCProcCacheLock = PTHREAD_MUTEX_INITIALIZER;
 - (void)populateMetadataForProcess:(TCProcessInfo *)process {
     if (!process || process.pid <= 1) return;
     if (process.executablePath.length && process.bundleIdentifier.length) return;
+    double ttl = TCFastExecMetadataCacheTTL();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     pthread_mutex_lock(&gTCProcCacheLock);
     if (!gTCMetaCache) gTCMetaCache = [NSMutableDictionary dictionary];
+    if (!gTCMetaCacheTimes) gTCMetaCacheTimes = [NSMutableDictionary dictionary];
     NSDictionary *cached = gTCMetaCache[@(process.pid)];
+    NSNumber *cachedAt = gTCMetaCacheTimes[@(process.pid)];
+    BOOL cacheFresh = cached != nil && ttl > 0 && cachedAt != nil &&
+        (now - cachedAt.doubleValue) < ttl;
     pthread_mutex_unlock(&gTCProcCacheLock);
-    NSString *path = cached[@"path"];
-    NSString *bundle = cached[@"bundle"];
+    if (cached && !cacheFresh) {
+        [TCFastExecRecordMetric(@"metadata.cache.expired", 1)];
+    }
+    NSString *path = cacheFresh ? cached[@"path"] : nil;
+    NSString *bundle = cacheFresh ? cached[@"bundle"] : nil;
     if (!path) {
         path = [self executablePathForPID:process.pid] ?: @"";
         bundle = [self bundleIDForPID:process.pid] ?: @"";
         pthread_mutex_lock(&gTCProcCacheLock);
         gTCMetaCache[@(process.pid)] = @{@"path": path, @"bundle": bundle};
+        gTCMetaCacheTimes[@(process.pid)] = @(CFAbsoluteTimeGetCurrent());
         pthread_mutex_unlock(&gTCProcCacheLock);
+    } else {
+        [TCFastExecRecordMetric(@"metadata.cache.hit", 1)];
     }
     process.executablePath = path;
     process.bundleIdentifier = bundle;
 }
 
 - (NSArray<TCProcessInfo *> *)mobileProcesses {
-    if (TCFastExecIsEnabled()) {
+    double ttl = TCFastExecProcessCacheTTL();
+    if (ttl > 0) {
         pthread_mutex_lock(&gTCProcCacheLock);
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (gTCProcCache && now - gTCProcCacheTime < 0.75) {
+        if (gTCProcCache && now - gTCProcCacheTime < ttl) {
             NSArray *cached = gTCProcCache;
             pthread_mutex_unlock(&gTCProcCacheLock);
+            [TCFastExecRecordMetric(@"process.cache.hit", 1)];
             return cached;
         }
         pthread_mutex_unlock(&gTCProcCacheLock);
@@ -172,11 +187,12 @@ static pthread_mutex_t gTCProcCacheLock = PTHREAD_MUTEX_INITIALIZER;
         if (!next || next == proc) break;
         proc = next;
     }
-    if (TCFastExecIsEnabled()) {
+    if (ttl > 0) {
         pthread_mutex_lock(&gTCProcCacheLock);
         gTCProcCache = [out copy];
         gTCProcCacheTime = CFAbsoluteTimeGetCurrent();
         pthread_mutex_unlock(&gTCProcCacheLock);
+        [TCFastExecRecordMetric(@"process.cache.miss", 1)];
     }
     return out;
 }
@@ -184,7 +200,32 @@ static pthread_mutex_t gTCProcCacheLock = PTHREAD_MUTEX_INITIALIZER;
 - (nullable TCProcessInfo *)processForPID:(pid_t)pid {
     TCKernel *kernel = TCKernel.shared;
     uint64_t head = self.allprocAddress;
-    if (!kernel.ready || !head || pid <= 1) return nil;
+    if (!kernel.ready || !head || pid < 1) return nil;
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCProcCacheLock);
+        NSArray<TCProcessInfo *> *cached = gTCProcCache;
+        double ttl = TCFastExecProcessCacheTTL();
+        BOOL fresh = cached && (CFAbsoluteTimeGetCurrent() - gTCProcCacheTime) < ttl;
+        pthread_mutex_unlock(&gTCProcCacheLock);
+        if (fresh) {
+            for (TCProcessInfo *info in cached) {
+                if (info.pid == pid) {
+                    TCProcessInfo *copy = [TCProcessInfo new];
+                    copy.pid = info.pid;
+                    copy.procAddress = info.procAddress;
+                    copy.taskAddress = info.taskAddress;
+                    copy.name = info.name;
+                    copy.uid = info.uid;
+                    copy.executablePath = info.executablePath;
+                    copy.bundleIdentifier = info.bundleIdentifier;
+                    if (!copy.executablePath.length || !copy.bundleIdentifier.length)
+                        [self populateMetadataForProcess:copy];
+                    [TCFastExecRecordMetric(@"process.pid_cache.hit", 1)];
+                    return copy;
+                }
+            }
+        }
+    }
     uint64_t proc = [kernel read64OrZero:head];
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t found = [kernel read32OrZero:proc + kProcPidOffset];

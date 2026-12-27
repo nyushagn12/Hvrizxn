@@ -5,8 +5,10 @@ NS_ASSUME_NONNULL_BEGIN
 typedef void (^TCLogBlock)(NSString *line);
 
 /// TweakCore's only kernel primitive: Terminus KRW.
-/// No ucred, SPTM, launchd or root-daemon mutation is implemented anywhere
-/// in TweakCore. All process targeting is restricted to mobile processes.
+/// FastExec and classic Terminus never mutate credentials, SPTM, launchd or
+/// root daemons. AdvancedExec optionally elevates only the watcher's own
+/// credentials to uid/gid 0. All process targeting stays restricted to
+/// mobile processes.
 @interface TCKernel : NSObject
 @property (atomic, readonly, getter=isReady) BOOL ready;
 @property (atomic, readonly) uint64_t kernelSlide;

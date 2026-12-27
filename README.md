@@ -4,7 +4,9 @@ Meet Hvrizxn: a semi-jailbreak, trying to maximize as much as possible. Hvrizxn 
 
 ## What it is
 
-- **Terminus KRW only** — no ucred, SPTM, launchd or root-daemon tampering.
+- **FastExec** — unrestricted mobile backend with the fake-root path shim and fast caches; never changes credentials.
+- **AdvancedExec** — attempts real uid/gid 0 root credentials plus a real `/var/jb` environment; falls back safely when the credential layout is ambiguous.
+- **Terminus KRW only** — no SPTM, launchd or root-daemon tampering.
 - Targets **mobile processes only** (SpringBoard, Preferences, apps, extensions).
 - **TweakCore** replaces Cyanide-style RemoteCall with a KRW-backed executor and injection layer.
 - **Fakeroot + `/var/jb` path-redirection shim** so traditional rootless `.deb` tweaks can be installed into `/var/mobile/TweakCore`.

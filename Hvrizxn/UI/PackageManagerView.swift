@@ -443,10 +443,25 @@ struct SileoPackagesTab: View {
     @EnvironmentObject var model: AppModel
     @State private var query = ""
     @State private var installedOnly = false
+    @State private var upgradesOnly = false
+    @State private var selectedSection = "All"
+
+    private var sections: [String] {
+        let names = Set(model.packages.map { pkg in
+            let s = pkg.section.trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? "Tweaks" : s
+        })
+        return ["All"] + names.sorted()
+    }
 
     var filtered: [TCDebPackage] {
         model.packages.filter { pkg in
             if installedOnly && !model.isInstalled(pkg) { return false }
+            if upgradesOnly && !model.isUpgradeAvailable(pkg) { return false }
+            if selectedSection != "All" {
+                let section = pkg.section.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (section.isEmpty ? "Tweaks" : section) != selectedSection { return false }
+            }
             if query.trimmingCharacters(in: .whitespaces).isEmpty { return true }
             return pkg.name.localizedCaseInsensitiveContains(query) ||
                 pkg.packageID.localizedCaseInsensitiveContains(query) ||
@@ -480,12 +495,25 @@ struct SileoPackagesTab: View {
                     .background(SileoTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(SileoTheme.stroke, lineWidth: 1))
 
-                    HStack(spacing: 8) {
-                        filterChip("All Packages", active: !installedOnly) { installedOnly = false }
-                        filterChip("Installed", active: installedOnly) { installedOnly = true }
-                        Spacer()
-                        if model.isLoadingRepos {
-                            ProgressView().tint(SileoTheme.accent).scaleEffect(0.8)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            filterChip("All", active: !installedOnly && !upgradesOnly) {
+                                installedOnly = false; upgradesOnly = false
+                            }
+                            filterChip("Installed", active: installedOnly) {
+                                installedOnly = true; upgradesOnly = false
+                            }
+                            filterChip("Upgrades", active: upgradesOnly) {
+                                upgradesOnly = true; installedOnly = false
+                            }
+                            ForEach(sections.filter { $0 != "All" }, id: \.self) { section in
+                                filterChip(section, active: selectedSection == section) {
+                                    selectedSection = (selectedSection == section) ? "All" : section
+                                }
+                            }
+                            if model.isLoadingRepos {
+                                ProgressView().tint(SileoTheme.accent).scaleEffect(0.8)
+                            }
                         }
                     }
 
@@ -507,8 +535,8 @@ struct SileoPackagesTab: View {
                                 .sileoCard()
                         }
                     } else {
-                        SileoSectionTitle(title: installedOnly ? "Installed" : "All Packages",
-                                          trailing: "\(filtered.count) results")
+                        SileoSectionTitle(title: upgradesOnly ? "Upgrades" : (installedOnly ? "Installed" : "Packages"),
+                                          trailing: "\(filtered.count) result(s)")
                             .padding(.top, 4)
                         ForEach(filtered) { pkg in
                             NavigationLink {
@@ -707,9 +735,9 @@ struct SileoSettingsTab: View {
                             .pickerStyle(.segmented)
                             .tint(SileoTheme.accent)
                             Text(model.backendIndex == 0
-                                 ? "FastExec plus root access setup: /var/jb link, sandbox escape and library-validation clearing."
+                                 ? "Attempts real uid=0 root credentials, real /var/jb link, sandbox escape and library-validation clearing."
                                  : model.backendIndex == 1
-                                 ? "Faster Terminus fork with caches and the fast install pipeline."
+                                 ? "Unrestricted mobile process plus fake-root path shim and fast caches. Does not attempt real root."
                                  : "Classic Terminus timing and conservative install path.")
                                 .font(.system(size: 10.5))
                                 .foregroundStyle(SileoTheme.tertiaryText)
@@ -810,6 +838,18 @@ struct SileoSettingsTab: View {
                                 .foregroundStyle(SileoTheme.secondaryText)
                                 .textSelection(.enabled)
                         }
+                        Button {
+                            model.refreshBackendDiagnostics()
+                        } label: {
+                            Label("Backend Diagnostics", systemImage: "waveform.path.ecg")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(SileoTheme.cardRaised)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                         Button {
                             model.refreshWatcherLogs()
                         } label: {

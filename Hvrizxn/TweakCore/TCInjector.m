@@ -23,6 +23,7 @@ extern int proc_pidpath(int, void *, uint32_t);
 static NSMutableSet<NSString *> *gTCSignedShimPaths;
 static NSString *gTCCompatAliasRoot;
 static NSMutableSet<NSNumber *> *gTCSandboxPatchedPIDs;
+static NSMutableDictionary<NSNumber *, NSMutableSet<NSString *> *> *gTCInjectedPaths;
 static pthread_mutex_t gTCShimCacheLock = PTHREAD_MUTEX_INITIALIZER;
 
 static NSError *TCInjectError(NSInteger code, NSString *message) {
@@ -192,16 +193,39 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         if (error) *error = TCInjectError(2, @"target is not an allowed mobile process");
         return NO;
     }
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSString *> *validPaths = [NSMutableArray array];
+    NSUInteger skipped = 0;
     for (NSString *path in paths) {
         if (![path isKindOfClass:NSString.class] || !path.length) continue;
-        if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        if (![fm fileExistsAtPath:path]) {
             if (logBlock) logBlock([NSString stringWithFormat:@"Skipping missing dylib: %@", path]);
             continue;
         }
+        if (TCFastExecIsEnabled()) {
+            pthread_mutex_lock(&gTCShimCacheLock);
+            BOOL alreadyInjected = [gTCInjectedPaths[@(pid)] containsObject:path];
+            pthread_mutex_unlock(&gTCShimCacheLock);
+            if (alreadyInjected) {
+                skipped++;
+                if (logBlock) logBlock([NSString stringWithFormat:
+                    @"Skipping already-injected %@ in %@ (%d)",
+                    path.lastPathComponent, proc.name, pid]);
+                continue;
+            }
+        }
+        // Target processes frequently run with a umask/sandbox that rejects
+        // dylibs without world read/execute bits; normalize before dlopen.
+        chmod(path.fileSystemRepresentation, 0755);
         [validPaths addObject:path];
     }
     if (!validPaths.count) {
+        if (skipped > 0) {
+            if (successList)
+                for (NSUInteger i = 0; i < skipped; ++i) [successList addObject:@(YES)];
+            [TCFastExecRecordMetric(@"inject.skipped", (double)skipped)];
+            return YES;
+        }
         if (error) *error = TCInjectError(3, @"no existing dylib to inject");
         return NO;
     }
@@ -230,9 +254,11 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                 pthread_mutex_lock(&gTCShimCacheLock);
                 [gTCSandboxPatchedPIDs addObject:@(pid)];
                 pthread_mutex_unlock(&gTCShimCacheLock);
+                [TCFastExecRecordMetric(@"inject.sandbox.ok", 1)];
                 if (logBlock) logBlock([NSString stringWithFormat:
                     @"Sandbox root access granted to %@ (%d)", proc.name, pid]);
             } else if (logBlock) {
+                if (sbError) [TCFastExecRecordMetric(@"inject.sandbox.failed", 1)];
                 logBlock([NSString stringWithFormat:
                     @"Sandbox root grant to %@: %@", proc.name,
                     sbError.localizedDescription ?: @"failed"]);
@@ -293,22 +319,32 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     }
 
     BOOL any = NO;
+    NSUInteger injectedCount = 0;
     for (NSString *path in validPaths) {
         @autoreleasepool {
             const char *utf8 = path.UTF8String;
             size_t length = strlen(utf8) + 1;
-            uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
-            uint64_t remoteString = 0;
-            NSError *opError = nil;
-            BOOL ok = NO;
-            if (krw_duo_general_call_name("malloc", mallocArgs, &remoteString, &opError) &&
-                remoteString) {
-                if (krw_duo_general_write(remoteString, utf8, length, &opError)) {
+            __block NSError *opError = nil;
+            __block BOOL ok = NO;
+            void (^attemptDlopen)(void) = ^{
+                uint64_t mallocArgs[8] = {length, 0, 0, 0, 0, 0, 0, 0};
+                uint64_t remoteString = 0;
+                NSError *callError = nil;
+                if (!krw_duo_general_call_name("malloc", mallocArgs, &remoteString, &callError) ||
+                    !remoteString) {
+                    opError = callError ?: TCInjectError(6, @"remote malloc failed");
+                    return;
+                }
+                if (!krw_duo_general_write(remoteString, utf8, length, &callError)) {
+                    opError = callError ?: TCInjectError(6, @"remote path write failed");
+                } else {
                     uint64_t dlArgs[8] = {remoteString, 0x102 /* RTLD_NOW | RTLD_GLOBAL */,
                                           0, 0, 0, 0, 0, 0};
                     uint64_t handle = 0;
-                    ok = krw_duo_general_call_name("dlopen", dlArgs, &handle, &opError) && handle != 0;
+                    ok = krw_duo_general_call_name("dlopen", dlArgs, &handle, &callError) &&
+                         handle != 0;
                     if (!ok) {
+                        opError = callError;
                         uint64_t errPtr = 0;
                         uint64_t zero[8] = {0};
                         if (krw_duo_general_call_name("dlerror", zero, &errPtr, nil) &&
@@ -324,16 +360,55 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                             opError = TCInjectError(6,
                                 @"target dlopen returned NULL (missing/invalid dylib)");
                     }
-                    uint64_t freeArgs[8] = {remoteString, 0, 0, 0, 0, 0, 0, 0};
-                    uint64_t ignored = 0;
-                    krw_duo_general_call_name("free", freeArgs, &ignored, nil);
+                }
+                uint64_t freeArgs[8] = {remoteString, 0, 0, 0, 0, 0, 0, 0};
+                uint64_t ignored = 0;
+                krw_duo_general_call_name("free", freeArgs, &ignored, nil);
+            };
+            attemptDlopen();
+            // EPERM from target dlopen usually means either the target still
+            // has Require LV or its sandbox extension was not applied yet.
+            // Re-apply both permissions and retry once before giving up.
+            if (!ok) {
+                NSString *msg = opError.localizedDescription ?: @"";
+                BOOL permissionFailure = [msg localizedCaseInsensitiveContainsString:
+                    @"not permitted"] ||
+                    [msg localizedCaseInsensitiveContainsString:@"permission denied"] ||
+                    [msg localizedCaseInsensitiveContainsString:@"code signature"] ||
+                    [msg localizedCaseInsensitiveContainsString:@"invalid code"];
+                if (permissionFailure && proc.procAddress) {
+                    if (logBlock) logBlock([NSString stringWithFormat:
+                        @"Permission failure injecting %@; re-applying sandbox/LV and retrying",
+                        path.lastPathComponent]);
+                    NSError *retrySb = nil;
+                    TCSandboxGrantRootAccessToProc(proc.procAddress, &retrySb);
+                    NSError *retryLv = nil;
+                    TCDisableLibraryValidation(pid, proc.procAddress, &retryLv);
+                    pthread_mutex_lock(&gTCShimCacheLock);
+                    if (!gTCSandboxPatchedPIDs) gTCSandboxPatchedPIDs = [NSMutableSet set];
+                    [gTCSandboxPatchedPIDs addObject:@(pid)];
+                    pthread_mutex_unlock(&gTCShimCacheLock);
+                    chmod(path.fileSystemRepresentation, 0755);
+                    attemptDlopen();
+                    if (!ok)
+                        opError = TCInjectError(6, [NSString stringWithFormat:
+                            @"%@ (sandbox/LV retry failed: %@ / %@)", msg,
+                            retrySb.localizedDescription ?: @"sandbox unchanged",
+                            retryLv.localizedDescription ?: @"LV unchanged"]);
                 }
             }
             if (ok) {
                 any = YES;
+                injectedCount++;
                 if (successList) [successList addObject:@(YES)];
                 if (logBlock) logBlock([NSString stringWithFormat:@"Injected %@ into %@ (%d)",
                     path.lastPathComponent, proc.name, pid]);
+                pthread_mutex_lock(&gTCShimCacheLock);
+                if (!gTCInjectedPaths) gTCInjectedPaths = [NSMutableDictionary dictionary];
+                NSMutableSet<NSString *> *set = gTCInjectedPaths[@(pid)];
+                if (!set) { set = [NSMutableSet set]; gTCInjectedPaths[@(pid)] = set; }
+                [set addObject:path];
+                pthread_mutex_unlock(&gTCShimCacheLock);
             } else {
                 if (successList) [successList addObject:@(NO)];
                 if (logBlock) logBlock([NSString stringWithFormat:
@@ -343,6 +418,13 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
             }
         }
     }
+    for (NSUInteger i = 0; i < skipped; ++i) {
+        if (successList) [successList addObject:@(YES)];
+    }
+    if (injectedCount > 0)
+        [TCFastExecRecordMetric(@"inject.ok", (double)injectedCount)];
+    if (injectedCount < validPaths.count)
+        [TCFastExecRecordMetric(@"inject.failed", (double)(validPaths.count - injectedCount))];
 
     krw_duo_general_session_stop();
     krw_duo_detach_worker_io();

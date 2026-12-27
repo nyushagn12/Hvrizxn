@@ -1028,7 +1028,7 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
 }
 
 static pid_t RCTargetPIDFromArguments(void) {
-    if (gTCTargetPIDOverride > 1) return gTCTargetPIDOverride;
+    if (gTCTargetPIDOverride >= 1) return gTCTargetPIDOverride;
     NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
     NSUInteger index = [arguments indexOfObject:@"--rc-target-pid"];
     if (index == NSNotFound || index + 1 >= arguments.count) return -1;

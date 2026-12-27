@@ -43,6 +43,7 @@ static time_t gTCWatcherStartTime = 0;
 static _Atomic pid_t gTCLastSpringBoardPID = 0;
 static BOOL TCWatcherSafeModeEnabled(void);
 static _Atomic BOOL gTCSelfSandboxPatched = NO;
+static _Atomic BOOL gTCRootEnvPrepared = NO;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -189,12 +190,27 @@ static void TCWatcherEscapeSelfSandbox(void) {
     if (TCAdvancedExecIsEnabled()) {
         NSError *rootError = nil;
         if (TCAdvancedExecPrepareRootEnvironment(&rootError)) {
+            atomic_store(&gTCRootEnvPrepared, YES);
             TCTweakCoreWatcherLog(@"AdvancedExec root environment ready (/var/jb)");
         } else {
             TCTweakCoreWatcherLog([NSString stringWithFormat:
                 @"AdvancedExec root environment: %@",
                 rootError.localizedDescription ?: @"unavailable"]);
         }
+    }
+}
+
+static void TCWatcherPrepareRootEnvironmentIfNeeded(void) {
+    if (!TCAdvancedExecIsEnabled()) return;
+    if (atomic_exchange(&gTCRootEnvPrepared, YES)) return;
+    NSError *rootError = nil;
+    if (TCAdvancedExecPrepareRootEnvironment(&rootError)) {
+        TCTweakCoreWatcherLog(@"AdvancedExec root environment ready (/var/jb)");
+    } else {
+        atomic_store(&gTCRootEnvPrepared, NO);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"AdvancedExec root environment: %@",
+            rootError.localizedDescription ?: @"unavailable"]);
     }
 }
 
@@ -239,6 +255,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         else if ([arg caseInsensitiveCompare:@"FAST"] == NSOrderedSame ||
                  [arg caseInsensitiveCompare:@"FASTEXEC"] == NSOrderedSame) index = 1;
         TCFastExecSetBackendIndex(index);
+        if (index == 0) {
+            if (!atomic_load(&gTCSelfSandboxPatched)) TCWatcherEscapeSelfSandbox();
+            TCWatcherPrepareRootEnvironmentIfNeeded();
+        }
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"Backend switched to %@", TCFastExecBackendName()]);
         return [NSString stringWithFormat:@"OK backend=%@", TCFastExecBackendName()];

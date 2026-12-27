@@ -418,24 +418,45 @@ static BOOL TCVnodeForFD(int fd, uint64_t *vnodeOut) {
     return YES;
 }
 
-static BOOL TCAPFSModeVerified(uint64_t vnode, const char *path,
-                               uint16_t *modeOut, uint64_t *modeWordOut) {
+static BOOL TCAPFSFindModeField(uint64_t vnode, const char *path,
+                                uint64_t *fsnodeOut, int *modeOffsetOut,
+                                uint64_t *modeWordOut) {
     struct stat st = {0};
     if (stat(path, &st) != 0) return NO;
-    uint64_t fsnode = 0;
-    if (!TCReadBuffer(vnode + 0xe0, &fsnode, sizeof(fsnode)) ||
-        !TCIsKernelPointer(fsnode)) return NO;
-    uint32_t uid = 0, gid = 0;
-    uint16_t mode = 0;
-    if (!TCReadBuffer(fsnode + 0x80, &uid, sizeof(uid)) ||
-        !TCReadBuffer(fsnode + 0x84, &gid, sizeof(gid)) ||
-        !TCReadBuffer(fsnode + 0x88, &mode, sizeof(mode))) return NO;
-    if (uid != st.st_uid || gid != st.st_gid || mode != (uint16_t)(st.st_mode & 0xffff))
-        return NO; // layout mismatch: fail closed and never change the mode
-    uint64_t word = 0;
-    if (!TCReadBuffer(fsnode + 0x88, &word, sizeof(word))) return NO;
-    if (modeOut) *modeOut = mode;
-    if (modeWordOut) *modeWordOut = word;
+    uint16_t wantMode = (uint16_t)(st.st_mode & 0xffff);
+    uint8_t vnodeBytes[0x200] = {0};
+    if (!TCReadBuffer(vnode, vnodeBytes, sizeof(vnodeBytes))) return NO;
+    uint64_t foundNode = 0;
+    int foundOffset = -1;
+    uint64_t foundWord = 0;
+    int matches = 0;
+    for (size_t voff = 0; voff + 8 <= sizeof(vnodeBytes); voff += 8) {
+        uint64_t ptr = 0;
+        memcpy(&ptr, vnodeBytes + voff, sizeof(ptr));
+        ptr = TCStripSignedPointer(ptr);
+        if (!TCIsKernelPointer(ptr)) continue;
+        uint8_t fsBytes[0x1c0] = {0};
+        if (!TCReadBuffer(ptr, fsBytes, sizeof(fsBytes))) continue;
+        for (size_t foff = 0x40; foff + 12 <= sizeof(fsBytes); foff += 4) {
+            uint32_t uid = 0, gid = 0;
+            uint16_t mode = 0;
+            memcpy(&uid, fsBytes + foff, 4);
+            memcpy(&gid, fsBytes + foff + 4, 4);
+            memcpy(&mode, fsBytes + foff + 8, 2);
+            if (uid != st.st_uid || gid != st.st_gid || mode != wantMode) continue;
+            uint64_t word = 0;
+            memcpy(&word, fsBytes + foff + 8, sizeof(word));
+            matches++;
+            foundNode = ptr;
+            foundOffset = (int)(foff + 8);
+            foundWord = word;
+            if (matches > 1) return NO; // ambiguous: fail closed
+        }
+    }
+    if (matches != 1 || !foundNode || foundOffset < 0) return NO;
+    if (fsnodeOut) *fsnodeOut = foundNode;
+    if (modeOffsetOut) *modeOffsetOut = foundOffset;
+    if (modeWordOut) *modeWordOut = foundWord;
     return YES;
 }
 
@@ -476,29 +497,38 @@ BOOL TCAdvancedExecPrepareRootEnvironment(NSError **error) {
         if (error) *error = TCSandboxError(42, @"could not resolve /private/var vnode");
         return NO;
     }
-    uint16_t originalMode = 0;
-    uint64_t originalWord = 0;
-    if (!TCAPFSModeVerified(vnode, "/private/var", &originalMode, &originalWord)) {
-        if (error) *error = TCSandboxError(43,
-            @"/private/var APFS fsnode layout mismatch (fail closed)");
-        return NO;
-    }
     uint64_t fsnode = 0;
-    if (!TCReadBuffer(vnode + 0xe0, &fsnode, sizeof(fsnode)) ||
-        !TCIsKernelPointer(fsnode)) {
-        if (error) *error = TCSandboxError(44, @"invalid /private/var fsnode");
+    int modeOffset = -1;
+    uint64_t originalWord = 0;
+    if (!TCAPFSFindModeField(vnode, "/private/var", &fsnode, &modeOffset,
+                             &originalWord)) {
+        if (error) *error = TCSandboxError(43,
+            @"/private/var APFS fsnode mode field discovery failed (fail closed)");
         return NO;
     }
+    uint16_t originalMode = (uint16_t)(originalWord & 0xffff);
+    uint64_t modeAddress = fsnode + (uint64_t)modeOffset;
+    uint64_t aligned = modeAddress & ~UINT64_C(7);
+    unsigned shift = (unsigned)((modeAddress & 7) * 8);
+    uint64_t alignedWord = 0;
+    if (!TCReadBuffer(aligned, &alignedWord, sizeof(alignedWord)) ||
+        shift > 48) {
+        if (error) *error = TCSandboxError(44, @"invalid APFS mode word");
+        return NO;
+    }
+    uint64_t originalAlignedWord = alignedWord;
     uint16_t writableMode = originalMode | 0777;
-    uint64_t updatedWord = (originalWord & ~UINT64_C(0xffff)) | writableMode;
+    uint64_t mask = UINT64_C(0xffff) << shift;
+    uint64_t updatedWord = (alignedWord & ~mask) |
+                           ((uint64_t)writableMode << shift);
     BOOL created = NO;
     int linkRc = -1;
-    if (TCWrite64Checked(fsnode + 0x88, updatedWord)) {
+    if (TCWrite64Checked(aligned, updatedWord)) {
         sync();
         linkRc = symlink(jbRoot.fileSystemRepresentation, "/var/jb");
         created = (linkRc == 0);
         // Restore original owner/mode unconditionally.
-        BOOL restored = TCWrite64Checked(fsnode + 0x88, originalWord);
+        BOOL restored = TCWrite64Checked(aligned, originalAlignedWord);
         sync();
         if (!restored) {
             if (error) *error = TCSandboxError(45,

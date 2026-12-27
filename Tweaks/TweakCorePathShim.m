@@ -5,6 +5,7 @@
 #import <stdarg.h>
 #import <stdio.h>
 #import <string.h>
+#import <dlfcn.h>
 #import <sys/stat.h>
 #import <sys/mount.h>
 #import <dirent.h>
@@ -173,6 +174,14 @@ int tc_renameat(int fromfd, const char *from, int tofd, const char *to) {
     return orig ? orig(fromfd, TCMappedPath(from), tofd, TCMappedPath(to)) : -1;
 }
 
+void *tc_dlopen(const char *path, int flags) {
+    static void *(*orig)(const char *, int) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "dlopen");
+    if (!orig) return NULL;
+    if (!path) return orig(path, flags);
+    return orig(TCMappedPath(path), flags);
+}
+
 __attribute__((used)) static struct {
     const void *replacement;
     const void *replacee;
@@ -196,4 +205,5 @@ __attribute__((used)) static struct {
     {(const void *)tc_unlinkat, (const void *)unlinkat},
     {(const void *)tc_mkdirat, (const void *)mkdirat},
     {(const void *)tc_renameat, (const void *)renameat},
+    {(const void *)tc_dlopen, (const void *)dlopen},
 };

@@ -155,58 +155,97 @@ void MSHookMessageEx(Class cls, SEL sel, IMP replacement, IMP *result) {
     method_setImplementation(method, replacement);
 }
 
+static BOOL TCProtectCodePage(void *ptr, BOOL writable) {
+    size_t pageSize = 4096;
+    uintptr_t page = (uintptr_t)ptr & ~(pageSize - 1);
+    if (writable) {
+        kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page,
+            pageSize * 2, false, VM_PROT_READ | VM_PROT_WRITE |
+            VM_PROT_EXECUTE | VM_PROT_COPY);
+        if (kr == KERN_SUCCESS) return YES;
+        return mprotect((void *)page, pageSize * 2,
+                        PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    }
+    vm_protect(mach_task_self(), (vm_address_t)page, pageSize * 2,
+               false, VM_PROT_READ | VM_PROT_EXECUTE);
+    mprotect((void *)page, pageSize * 2, PROT_READ | PROT_EXEC);
+    return YES;
+}
+
+static void *TCMakeAbsoluteTrampoline(uintptr_t target) {
+    void *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return NULL;
+    uint32_t *t = (uint32_t *)tramp;
+    t[0] = 0x58000050; // ldr x16, #8
+    t[1] = 0xD61F0200; // br x16
+    *(uint64_t *)((uint8_t *)tramp + 8) = (uint64_t)target;
+    mprotect(tramp, 4096, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char *)tramp, (char *)tramp + 16);
+    return tramp;
+}
+
+static BOOL TCPatchBranch(void *symbol, void *replace) {
+    if (!TCProtectCodePage(symbol, YES)) return NO;
+    uint32_t patch[4];
+    patch[0] = 0x58000050; // ldr x16, #8
+    patch[1] = 0xD61F0200; // br x16
+    *(uint64_t *)&patch[2] = (uint64_t)(uintptr_t)replace;
+    memcpy(symbol, patch, 16);
+    __builtin___clear_cache((char *)symbol, (char *)symbol + 16);
+    TCProtectCodePage(symbol, NO);
+    return YES;
+}
+
 void MSHookFunction(void *symbol, void *replace, void **result) {
     if (!symbol || !replace) return;
     if (result) *result = NULL;
     uint32_t *insns = (uint32_t *)symbol;
-    // Only hook when the first four instructions are position-independent.
+    uint32_t first = insns[0];
+    if ((first & 0xFC000000) == 0x14000000) { // b target thunk
+        int32_t imm = (int32_t)(first << 6) >> 6;
+        uintptr_t target = (uintptr_t)symbol + (intptr_t)(imm * 4);
+        void *tramp = TCMakeAbsoluteTrampoline(target);
+        if (!tramp) return;
+        if (!TCPatchBranch(symbol, replace)) { munmap(tramp, 4096); return; }
+        if (result) *result = tramp;
+        return;
+    }
+    if ((first & 0xFFFFFC1F) == 0xD65F0000) { // bare ret
+        void *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tramp == MAP_FAILED) return;
+        *(uint32_t *)tramp = 0xD65F03C0;
+        mprotect(tramp, 4096, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)tramp, (char *)tramp + 4);
+        if (!TCPatchBranch(symbol, replace)) { munmap(tramp, 4096); return; }
+        if (result) *result = tramp;
+        return;
+    }
     for (int i = 0; i < 4; ++i) {
         uint32_t insn = insns[i];
         BOOL unsafe = NO;
-        if ((insn & 0xFC000000) == 0x14000000) unsafe = YES; // B
-        if ((insn & 0xFC000000) == 0x94000000) unsafe = YES; // BL
-        if ((insn & 0xFF000010) == 0x54000000) unsafe = YES; // B.cond
-        if ((insn & 0x7E000000) == 0x34000000) unsafe = YES; // CBZ/CBNZ
-        if ((insn & 0x7E000000) == 0x36000000) unsafe = YES; // TBZ/TBNZ
-        if ((insn & 0x9F000000) == 0x10000000) unsafe = YES; // ADR/ADRP
-        if ((insn & 0x3B000000) == 0x18000000) unsafe = YES; // LDR literal
-        if ((insn & 0xFE000000) == 0xD6000000) unsafe = YES; // BR/BLR/RET
+        if ((insn & 0xFC000000) == 0x14000000) unsafe = YES;
+        if ((insn & 0xFC000000) == 0x94000000) unsafe = YES;
+        if ((insn & 0xFF000010) == 0x54000000) unsafe = YES;
+        if ((insn & 0x7E000000) == 0x34000000) unsafe = YES;
+        if ((insn & 0x7E000000) == 0x36000000) unsafe = YES;
+        if ((insn & 0x9F000000) == 0x10000000) unsafe = YES;
+        if ((insn & 0x3B000000) == 0x18000000) unsafe = YES;
+        if ((insn & 0xFE000000) == 0xD6000000) unsafe = YES;
         if (unsafe) return;
     }
-    size_t pageSize = 4096;
-    uintptr_t page = (uintptr_t)symbol & ~(pageSize - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page,
-        pageSize * 2, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
-    if (kr != KERN_SUCCESS) {
-        kr = mprotect((void *)page, pageSize * 2,
-            PROT_READ | PROT_WRITE | PROT_EXEC);
-        if (kr != 0) return;
-    }
-    void *tramp = mmap(NULL, pageSize, PROT_READ | PROT_WRITE,
+    void *tramp = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (tramp == MAP_FAILED) {
-        vm_protect(mach_task_self(), (vm_address_t)page, pageSize * 2, false,
-            VM_PROT_READ | VM_PROT_EXECUTE);
-        return;
-    }
+    if (tramp == MAP_FAILED) return;
     memcpy(tramp, symbol, 16);
     uint32_t *t = (uint32_t *)((uint8_t *)tramp + 16);
-    t[0] = 0x58000050; // ldr x16, #8 (literal at +24)
-    t[1] = 0xD61F0200; // br x16
+    t[0] = 0x58000050;
+    t[1] = 0xD61F0200;
     *(uint64_t *)((uint8_t *)tramp + 24) = (uint64_t)((uintptr_t)symbol + 16);
-    mprotect(tramp, pageSize, PROT_READ | PROT_EXEC);
-    uint32_t patch[4];
-    patch[0] = 0x58000050;
-    patch[1] = 0xD61F0200;
-    *(uint64_t *)&patch[2] = (uint64_t)(uintptr_t)replace;
-    memcpy(symbol, patch, 16);
-    __builtin___clear_cache((char *)symbol, (char *)symbol + 16);
+    mprotect(tramp, 4096, PROT_READ | PROT_EXEC);
     __builtin___clear_cache((char *)tramp, (char *)tramp + 32);
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, pageSize * 2,
-        false, VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr != KERN_SUCCESS) {
-        mprotect((void *)page, pageSize * 2, PROT_READ | PROT_EXEC);
-    }
+    if (!TCPatchBranch(symbol, replace)) { munmap(tramp, 4096); return; }
     if (result) *result = tramp;
 }
 

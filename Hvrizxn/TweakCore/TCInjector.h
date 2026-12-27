@@ -2,6 +2,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class TCProcessInfo;
+
 /// TweakCore injects dylibs into mobile processes using Terminus KRW via the
 /// guarded exception-port executor. No ucred, SPTM, launchd or root-daemon
 /// memory is modified.

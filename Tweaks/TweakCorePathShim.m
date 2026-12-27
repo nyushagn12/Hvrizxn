@@ -10,10 +10,24 @@
 #import <sys/mount.h>
 #import <dirent.h>
 #import <unistd.h>
+#import <spawn.h>
+#import <errno.h>
 
 #ifndef O_TMPFILE
 #define O_TMPFILE 0
 #endif
+
+
+// Internal Darwin libc entry points that callers often use directly.
+extern int __open(const char *, int, ...);
+extern int __openat(int, const char *, int, ...);
+extern int __stat(const char *, struct stat *);
+extern int __lstat(const char *, struct stat *);
+extern int __access(const char *, int);
+extern int __unlink(const char *);
+extern int __mkdir(const char *, mode_t);
+extern ssize_t __readlink(const char *, char *, size_t);
+extern int __rename(const char *, const char *);
 
 static char gTCRoot[PATH_MAX];
 
@@ -37,19 +51,25 @@ static void TCRootInit(void) {
     strlcpy(gTCRoot, "/var/mobile/TweakCore", sizeof(gTCRoot));
 }
 
-static const char *TCMappedPath(const char *path) {
+static const char *TCMappedPathInto(const char *path, char *buffer, size_t size) {
     TCRootInit();
-    static _Thread_local char buffer[PATH_MAX];
     if (!path) return path;
-    if (strncmp(path, "/var/jb", 7) == 0) {
-        snprintf(buffer, sizeof(buffer), "%s/rootfs/var/jb%s", gTCRoot, path + 7);
+    if (strncmp(path, "/var/jb", 7) == 0 &&
+        (path[7] == '\0' || path[7] == '/')) {
+        snprintf(buffer, size, "%s/rootfs/var/jb%s", gTCRoot, path + 7);
         return buffer;
     }
-    if (strncmp(path, "/var/mobile/TweakCore", 21) == 0) {
-        snprintf(buffer, sizeof(buffer), "%s%s", gTCRoot, path + 21);
+    if (strncmp(path, "/var/mobile/TweakCore", 21) == 0 &&
+        (path[21] == '\0' || path[21] == '/')) {
+        snprintf(buffer, size, "%s%s", gTCRoot, path + 21);
         return buffer;
     }
     return path;
+}
+
+static const char *TCMappedPath(const char *path) {
+    static _Thread_local char buffer[PATH_MAX];
+    return TCMappedPathInto(path, buffer, sizeof(buffer));
 }
 
 int tc_open(const char *path, int flags, ...) {
@@ -135,7 +155,10 @@ int tc_statfs(const char *path, struct statfs *buf) {
 int tc_rename(const char *from, const char *to) {
     static int (*orig)(const char *, const char *) = NULL;
     if (!orig) orig = dlsym(RTLD_NEXT, "rename");
-    return orig ? orig(TCMappedPath(from), TCMappedPath(to)) : -1;
+    char fromBuf[PATH_MAX], toBuf[PATH_MAX];
+    const char *f = TCMappedPathInto(from, fromBuf, sizeof(fromBuf));
+    const char *t = TCMappedPathInto(to, toBuf, sizeof(toBuf));
+    return orig ? orig(f, t) : -1;
 }
 
 int tc_rmdir(const char *path) {
@@ -171,7 +194,105 @@ int tc_mkdirat(int fd, const char *path, mode_t mode) {
 int tc_renameat(int fromfd, const char *from, int tofd, const char *to) {
     static int (*orig)(int, const char *, int, const char *) = NULL;
     if (!orig) orig = dlsym(RTLD_NEXT, "renameat");
-    return orig ? orig(fromfd, TCMappedPath(from), tofd, TCMappedPath(to)) : -1;
+    char fromBuf[PATH_MAX], toBuf[PATH_MAX];
+    const char *f = TCMappedPathInto(from, fromBuf, sizeof(fromBuf));
+    const char *t = TCMappedPathInto(to, toBuf, sizeof(toBuf));
+    return orig ? orig(fromfd, f, tofd, t) : -1;
+}
+
+int tc___open(const char *path, int flags, ...) {
+    static int (*orig)(const char *, int, ...) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__open");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+    }
+    return orig ? orig(TCMappedPath(path), flags, mode) : -1;
+}
+
+int tc___openat(int fd, const char *path, int flags, ...) {
+    static int (*orig)(int, const char *, int, ...) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__openat");
+    mode_t mode = 0;
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap; va_start(ap, flags); mode = (mode_t)va_arg(ap, int); va_end(ap);
+    }
+    return orig ? orig(fd, TCMappedPath(path), flags, mode) : -1;
+}
+
+int tc___stat(const char *path, struct stat *buf) {
+    static int (*orig)(const char *, struct stat *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__stat");
+    return orig ? orig(TCMappedPath(path), buf) : -1;
+}
+
+int tc___lstat(const char *path, struct stat *buf) {
+    static int (*orig)(const char *, struct stat *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__lstat");
+    return orig ? orig(TCMappedPath(path), buf) : -1;
+}
+
+int tc___access(const char *path, int mode) {
+    static int (*orig)(const char *, int) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__access");
+    return orig ? orig(TCMappedPath(path), mode) : -1;
+}
+
+int tc___unlink(const char *path) {
+    static int (*orig)(const char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__unlink");
+    return orig ? orig(TCMappedPath(path)) : -1;
+}
+
+int tc___mkdir(const char *path, mode_t mode) {
+    static int (*orig)(const char *, mode_t) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__mkdir");
+    return orig ? orig(TCMappedPath(path), mode) : -1;
+}
+
+ssize_t tc___readlink(const char *path, char *buf, size_t bufsiz) {
+    static ssize_t (*orig)(const char *, char *, size_t) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__readlink");
+    return orig ? orig(TCMappedPath(path), buf, bufsiz) : -1;
+}
+
+int tc___rename(const char *from, const char *to) {
+    static int (*orig)(const char *, const char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "__rename");
+    char fromBuf[PATH_MAX], toBuf[PATH_MAX];
+    const char *f = TCMappedPathInto(from, fromBuf, sizeof(fromBuf));
+    const char *t = TCMappedPathInto(to, toBuf, sizeof(toBuf));
+    return orig ? orig(f, t) : -1;
+}
+
+int tc_posix_spawn(pid_t *pid, const char *path,
+                   const posix_spawn_file_actions_t *actions,
+                   const posix_spawnattr_t *attr,
+                   char *const argv[], char *const envp[]) {
+    static int (*orig)(pid_t *, const char *,
+                       const posix_spawn_file_actions_t *,
+                       const posix_spawnattr_t *,
+                       char *const[], char *const[]) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "posix_spawn");
+    return orig ? orig(pid, TCMappedPath(path), actions, attr, argv, envp) : ENOSYS;
+}
+
+int tc_posix_spawnp(pid_t *pid, const char *file,
+                    const posix_spawn_file_actions_t *actions,
+                    const posix_spawnattr_t *attr,
+                    char *const argv[], char *const envp[]) {
+    static int (*orig)(pid_t *, const char *,
+                       const posix_spawn_file_actions_t *,
+                       const posix_spawnattr_t *,
+                       char *const[], char *const[]) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "posix_spawnp");
+    return orig ? orig(pid, TCMappedPath(file), actions, attr, argv, envp) : ENOSYS;
+}
+
+int tc_execve(const char *path, char *const argv[], char *const envp[]) {
+    static int (*orig)(const char *, char *const[], char *const[]) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "execve");
+    return orig ? orig(TCMappedPath(path), argv, envp) : ENOSYS;
 }
 
 void *tc_dlopen(const char *path, int flags) {
@@ -206,4 +327,16 @@ __attribute__((used)) static struct {
     {(const void *)tc_mkdirat, (const void *)mkdirat},
     {(const void *)tc_renameat, (const void *)renameat},
     {(const void *)tc_dlopen, (const void *)dlopen},
+    {(const void *)tc___open, (const void *)__open},
+    {(const void *)tc___openat, (const void *)__openat},
+    {(const void *)tc___stat, (const void *)__stat},
+    {(const void *)tc___lstat, (const void *)__lstat},
+    {(const void *)tc___access, (const void *)__access},
+    {(const void *)tc___unlink, (const void *)__unlink},
+    {(const void *)tc___mkdir, (const void *)__mkdir},
+    {(const void *)tc___readlink, (const void *)__readlink},
+    {(const void *)tc___rename, (const void *)__rename},
+    {(const void *)tc_posix_spawn, (const void *)posix_spawn},
+    {(const void *)tc_posix_spawnp, (const void *)posix_spawnp},
+    {(const void *)tc_execve, (const void *)execve},
 };

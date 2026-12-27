@@ -480,6 +480,19 @@ static void TCWatcherHandleClient(int client) {
     }
 }
 
+static BOOL TCWatcherSafeModeEnabled(void) {
+    NSDictionary *safe = [NSDictionary dictionaryWithContentsOfFile:
+        TCVirtualFS.shared.safeModePath];
+    return [safe[@"*"] boolValue] || [safe[@"SpringBoard"] boolValue];
+}
+
+static void TCWatcherSetSafeMode(NSString *reason) {
+    NSDictionary *state = @{@"*": @YES, @"reason": reason ?: @"automatic"};
+    [state writeToFile:TCVirtualFS.shared.safeModePath atomically:YES];
+    TCTweakCoreWatcherLog([NSString stringWithFormat:
+        @"SAFE MODE ENABLED automatically: %@", reason ?: @"unknown"]);
+}
+
 static void TCWatcherStartSpringBoardMonitor(void) {
     dispatch_queue_t q = dispatch_queue_create("com.hvrizxn.tweakcore.monitor",
                                                DISPATCH_QUEUE_SERIAL);
@@ -487,31 +500,103 @@ static void TCWatcherStartSpringBoardMonitor(void) {
         0, 0, q);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
                               3 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
+    __block NSMutableArray<NSNumber *> *respawnTimes = [NSMutableArray array];
+    __block NSMutableSet<NSNumber *> *injectedPIDs = [NSMutableSet set];
+    __block pid_t lastPrefsPID = 0;
+    __block time_t lastAppSweep = 0;
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
             if (!TCKernel.shared.ready) return;
+            if (TCWatcherSafeModeEnabled()) return;
             pid_t known = atomic_load(&gTCLastSpringBoardPID);
             TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
-            if (!sb) return;
-            if (sb.pid == known) return;
-            if (known == 0) {
-                // First observation after watcher start: inject only if the
-                // caller already ran EXPLOIT, which set the hook once.
-                atomic_store(&gTCLastSpringBoardPID, sb.pid);
-                return;
-            }
-            atomic_store(&gTCLastSpringBoardPID, sb.pid);
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"SpringBoard respawned (pid=%d); re-injecting TweakCore hook", sb.pid]);
-            dispatch_async(gTCCommandQueue, ^{
-                @autoreleasepool {
-                    NSError *error = nil;
-                    if (![TCInjector.shared ensureSpringBoardHook:&error])
+            if (sb) {
+                if (sb.pid != known) {
+                    if (known != 0) {
+                        time_t now = time(NULL);
+                        [respawnTimes addObject:@(now)];
+                        NSMutableArray<NSNumber *> *keep = [NSMutableArray array];
+                        for (NSNumber *t in respawnTimes)
+                            if (now - t.longLongValue <= 120) [keep addObject:t];
+                        respawnTimes = keep;
+                        atomic_store(&gTCLastSpringBoardPID, sb.pid);
+                        if (respawnTimes.count >= 3) {
+                            TCWatcherSetSafeMode(@"SpringBoard respawned 3 times within 120 seconds");
+                            return;
+                        }
                         TCTweakCoreWatcherLog([NSString stringWithFormat:
-                            @"SpringBoard re-injection failed: %@",
-                            error.localizedDescription ?: @"unknown"]);
+                            @"SpringBoard respawned (pid=%d); re-injecting TweakCore hook", sb.pid]);
+                        dispatch_async(gTCCommandQueue, ^{
+                            @autoreleasepool {
+                                NSError *error = nil;
+                                if (![TCInjector.shared ensureSpringBoardHook:&error])
+                                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                        @"SpringBoard re-injection failed: %@",
+                                        error.localizedDescription ?: @"unknown"]);
+                            }
+                        });
+                    } else {
+                        atomic_store(&gTCLastSpringBoardPID, sb.pid);
+                    }
                 }
-            });
+            }
+            // Preferences: inject preference bundles and tweaks as soon as
+            // Settings launches, independent of DYLD_INSERT_LIBRARIES.
+            TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
+            if (prefs && prefs.pid != lastPrefsPID) {
+                lastPrefsPID = prefs.pid;
+                NSUInteger tweakCount = [TCDeb.shared registeredTweaks].count;
+                if (tweakCount > 0) {
+                    dispatch_async(gTCCommandQueue, ^{
+                        @autoreleasepool {
+                            NSError *error = nil;
+                            if (![TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
+                                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                                error:&error])
+                                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                    @"Preferences injection failed: %@",
+                                    error.localizedDescription ?: @"unknown"]);
+                        }
+                    });
+                }
+            }
+            // Inject matching tweaks into newly launched app bundles.
+            time_t now = time(NULL);
+            if (now - lastAppSweep >= 3) {
+                lastAppSweep = now;
+                NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
+                NSMutableSet<NSNumber *> *live = [NSMutableSet set];
+                for (TCProcessInfo *proc in procs) {
+                    [live addObject:@(proc.pid)];
+                    if (proc.pid == getpid()) continue;
+                    if ([proc.name isEqualToString:@"SpringBoard"] ||
+                        [proc.name isEqualToString:@"Preferences"]) continue;
+                    if ([proc.bundleIdentifier.lowercaseString containsString:@"com.hvrizxn"]) continue;
+                    if (proc.bundleIdentifier.length == 0) {
+                        NSString *path = proc.executablePath;
+                        if (!path || (![path containsString:@"/Applications/"] &&
+                            ![path containsString:@"/Bundle/Application/"])) continue;
+                    }
+                    if ([injectedPIDs containsObject:@(proc.pid)]) continue;
+                    if (![TCInjector.shared hasMatchingTweakForProcess:proc]) continue;
+                    [injectedPIDs addObject:@(proc.pid)];
+                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                        @"Injecting matching tweaks into %@ (pid=%d)", proc.name, proc.pid]);
+                    dispatch_async(gTCCommandQueue, ^{
+                        @autoreleasepool {
+                            NSError *error = nil;
+                            if (![TCInjector.shared injectRegisteredTweaksIntoPID:proc.pid
+                                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                                error:&error])
+                                TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                    @"App injection failed for %@: %@", proc.name,
+                                    error.localizedDescription ?: @"unknown"]);
+                        }
+                    });
+                    break;
+                }
+                [injectedPIDs intersectSet:live];
+            }
         }
     });
     dispatch_resume(timer);

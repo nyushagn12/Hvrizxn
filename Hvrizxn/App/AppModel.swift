@@ -48,6 +48,7 @@ final class AppModel: ObservableObject {
     @Published var isProcessingQueue = false
     @Published var queueStatus = ""
     @Published var repoPackageCounts: [String: Int] = [:]
+    @Published var safeMode: Bool = false
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Hvrizxn",
@@ -69,6 +70,7 @@ final class AppModel: ObservableObject {
         _ = try? TCVirtualFS.shared().prepareDirectories()
         loadSources()
         refreshInstalled()
+        refreshSafeMode()
         if let args = ProcessInfo.processInfo.environment["TWEAKCORE_SHARED_DEB"],
            !args.isEmpty {
             pendingDebURL = URL(fileURLWithPath: args)
@@ -81,6 +83,24 @@ final class AppModel: ObservableObject {
 
     var installedPackageIDs: Set<String> {
         Set(installed.map(\.packageID))
+    }
+
+    func refreshSafeMode() {
+        let state = NSDictionary(contentsOfFile: TCVirtualFS.shared().safeModePath) as? [String: Any]
+        safeMode = (state?["*"] as? Bool) ?? false
+    }
+
+    func setSafeMode(_ enabled: Bool) {
+        let path = TCVirtualFS.shared().safeModePath
+        if enabled {
+            let state: [String: Any] = ["*": true, "reason": "user enabled"]
+            (state as NSDictionary).write(toFile: path, atomically: true)
+        } else {
+            let state: [String: Any] = [:]
+            (state as NSDictionary).write(toFile: path, atomically: true)
+        }
+        safeMode = enabled
+        appendLog(enabled ? "Safe Mode enabled" : "Safe Mode disabled")
     }
 
     func isInstalled(_ pkg: TCDebPackage) -> Bool {

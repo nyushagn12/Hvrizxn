@@ -360,6 +360,23 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     return any;
 }
 
+- (BOOL)hasMatchingTweakForProcess:(TCProcessInfo *)proc {
+    if (!proc || ![TCProcess.shared isAllowedTarget:proc]) return NO;
+    if (![proc.name isEqualToString:@"SpringBoard"] &&
+        ![proc.name isEqualToString:@"Preferences"]) {
+        NSString *path = proc.executablePath;
+        if (!path.length) path = [self executablePathForPID:proc.pid];
+        if (!path.length || (![path containsString:@"/Applications/"] &&
+            ![path containsString:@"/Bundle/Application/"])) return NO;
+    }
+    for (NSDictionary *entry in [TCDeb.shared registeredTweaks]) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        if (![entry[@"enabled"] boolValue]) continue;
+        if ([self filter:entry[@"filter"] allowsProcess:proc]) return YES;
+    }
+    return NO;
+}
+
 - (BOOL)ensureSpringBoardHook:(NSError **)error {
     TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
     if (!sb) {

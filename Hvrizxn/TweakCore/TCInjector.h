@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)injectRegisteredTweaksIntoPID:(pid_t)pid
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error;
+- (BOOL)hasMatchingTweakForProcess:(TCProcessInfo *)proc;
 - (BOOL)ensureSpringBoardHook:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;

@@ -700,6 +700,33 @@ struct SileoSettingsTab: View {
                         Divider().background(SileoTheme.stroke)
                         SettingsRow(icon: "square.stack.3d.up", title: "Installed",
                                     value: "\(model.installed.count) package(s)")
+                        Divider().background(SileoTheme.stroke)
+                        HStack(spacing: 11) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(SileoTheme.red.opacity(model.safeMode ? 0.22 : 0.14))
+                                    .frame(width: 29, height: 29)
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SileoTheme.red)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Safe Mode")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Text("Blocks all tweak injection until disabled")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(SileoTheme.tertiaryText)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { model.safeMode },
+                                set: { model.setSafeMode($0) }))
+                                .labelsHidden()
+                                .tint(SileoTheme.red)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
                     }
                     .sileoCard(padding: 4, radius: 18)
 

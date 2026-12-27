@@ -237,7 +237,7 @@ static void TCInstallAPI(JSContext *context, NSString *scriptName) {
     };
     context[@"Native"] = native;
     context[@"setTimeout"] = ^(JSValue *fn, double delayMs) {
-        if (![fn isObject] || ![fn isFunction]) return @0;
+        if (![fn isObject] || [fn isNull] || [fn isUndefined]) return @0;
         NSInteger ident = ++gTCJSTimerSequence;
         int64_t delay = (int64_t)MAX(0.0, MIN(delayMs, 600000.0)) * NSEC_PER_MSEC;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay),
@@ -247,7 +247,7 @@ static void TCInstallAPI(JSContext *context, NSString *scriptName) {
         return @(ident);
     };
     context[@"setInterval"] = ^(JSValue *fn, double delayMs) {
-        if (![fn isObject] || ![fn isFunction]) return @0;
+        if (![fn isObject] || [fn isNull] || [fn isUndefined]) return @0;
         NSInteger ident = ++gTCJSTimerSequence;
         int64_t delay = (int64_t)MAX(50.0, MIN(delayMs, 600000.0)) * NSEC_PER_MSEC;
         dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,

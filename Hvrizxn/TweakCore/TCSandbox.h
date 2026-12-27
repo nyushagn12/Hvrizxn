@@ -13,5 +13,11 @@ FOUNDATION_EXPORT BOOL TCSandboxGrantRootAccessToProc(uint64_t procAddress,
                                                       NSError **error);
 FOUNDATION_EXPORT BOOL TCSandboxGrantRootAccessToPID(pid_t pid,
                                                      NSError **error);
+/// Best-effort library-validation drop for a mobile target process. It reads
+/// the target csops status, locates the matching proc_ro p_csflags word, and
+/// clears CS_REQUIRE_LV/CS_FORCED_LV. Fails closed if discovery is ambiguous.
+FOUNDATION_EXPORT BOOL TCDisableLibraryValidation(pid_t pid,
+                                                  uint64_t procAddress,
+                                                  NSError **error);
 
 NS_ASSUME_NONNULL_END

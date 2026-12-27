@@ -237,6 +237,17 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                     @"Sandbox root grant to %@: %@", proc.name,
                     sbError.localizedDescription ?: @"failed"]);
             }
+            if (proc.procAddress) {
+                NSError *lvError = nil;
+                if (TCDisableLibraryValidation(pid, proc.procAddress, &lvError)) {
+                    if (logBlock) logBlock([NSString stringWithFormat:
+                        @"Library validation cleared for %@ (%d)", proc.name, pid]);
+                } else if (logBlock) {
+                    logBlock([NSString stringWithFormat:
+                        @"Library validation note for %@: %@", proc.name,
+                        lvError.localizedDescription ?: @"unchanged"]);
+                }
+            }
         }
     }
     [kernel prepareDuoSession];

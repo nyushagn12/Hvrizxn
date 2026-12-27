@@ -4,7 +4,26 @@
 #import "TCVirtualFS.h"
 #import <sys/stat.h>
 #import <string.h>
+#import <errno.h>
 #import <unistd.h>
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define TC_CS_OPS_STATUS 0
+#define TC_CS_VALID 0x00000001u
+#define TC_CS_ADHOC 0x00000002u
+#define TC_CS_GET_TASK_ALLOW 0x00000004u
+#define TC_CS_INSTALLER 0x00000008u
+#define TC_CS_FORCED_LV 0x00000010u
+#define TC_CS_HARD 0x00000100u
+#define TC_CS_KILL 0x00000200u
+#define TC_CS_RESTRICT 0x00000800u
+#define TC_CS_ENFORCEMENT 0x00001000u
+#define TC_CS_REQUIRE_LV 0x00002000u
+#define TC_CS_RUNTIME 0x00010000u
+#define TC_CS_LINKER_SIGNED 0x00020000u
+#define TC_CS_PLATFORM_BINARY 0x04000000u
+#define TC_CS_PLATFORM_PATH 0x08000000u
+#define TC_CS_DEBUGGED 0x10000000u
 
 static NSError *TCSandboxError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.Sandbox" code:code
@@ -261,4 +280,88 @@ BOOL TCSandboxEscapeSelf(NSError **error) {
         return YES;
     }
     return TCSandboxGrantRootAccessToPID(getpid(), error);
+}
+
+BOOL TCDisableLibraryValidation(pid_t pid, uint64_t procAddress, NSError **error) {
+    if (![TCKernel.shared isReady] || !TCIsKernelPointer(procAddress)) {
+        if (error) *error = TCSandboxError(30, @"KRW not ready for CS flags");
+        return NO;
+    }
+    uint32_t status = 0;
+    if (csops(pid, TC_CS_OPS_STATUS, &status, sizeof(status)) != 0) {
+        if (error) *error = TCSandboxError(31,
+            [NSString stringWithFormat:@"csops status for pid %d failed (errno %d)",
+                pid, errno]);
+        return NO;
+    }
+    uint64_t procRo = 0;
+    if (!TCReadBuffer(procAddress + 0x18, &procRo, sizeof(procRo)) ||
+        !TCIsKernelPointer(procRo)) {
+        if (error) *error = TCSandboxError(32, @"invalid proc_ro for CS flags");
+        return NO;
+    }
+    // p_csflags lives in proc_ro's proc_data group before p_ucred (0x30 on
+    // this A15 build). Scan the small candidate window and match the live
+    // csops status; refuse to write when the match is ambiguous.
+    const uint64_t scanStart = procRo + 0x10;
+    const size_t scanSize = 0x40;
+    uint8_t bytes[0x40] = {0};
+    if (!TCReadBuffer(scanStart, bytes, scanSize)) {
+        if (error) *error = TCSandboxError(33, @"could not read proc_ro flags");
+        return NO;
+    }
+    uint32_t knownMask = TC_CS_VALID | TC_CS_ADHOC | TC_CS_GET_TASK_ALLOW |
+        TC_CS_INSTALLER | TC_CS_FORCED_LV | TC_CS_HARD | TC_CS_KILL |
+        TC_CS_RESTRICT | TC_CS_ENFORCEMENT | TC_CS_REQUIRE_LV |
+        TC_CS_RUNTIME | TC_CS_LINKER_SIGNED | TC_CS_PLATFORM_BINARY |
+        TC_CS_PLATFORM_PATH | TC_CS_DEBUGGED;
+    uint32_t compare = status & knownMask;
+    uint32_t extra = TC_CS_ENFORCEMENT | TC_CS_PLATFORM_BINARY | TC_CS_PLATFORM_PATH;
+    int matchOffset = -1;
+    int matches = 0;
+    for (size_t off = 0; off + sizeof(uint32_t) <= scanSize; off += 4) {
+        uint32_t w = 0;
+        memcpy(&w, bytes + off, sizeof(w));
+        if ((w & ~knownMask) != 0) continue;
+        if ((w & TC_CS_VALID) == 0) continue;
+        uint32_t candidateCompare = w | extra;
+        if ((candidateCompare & ~TC_CS_REQUIRE_LV) == (compare & ~TC_CS_REQUIRE_LV)) {
+            matchOffset = (int)(scanStart + off);
+            matches++;
+        }
+    }
+    if (matches != 1 || matchOffset < 0) {
+        if (error) *error = TCSandboxError(34,
+            [NSString stringWithFormat:
+                @"CS flags discovery ambiguous or missing (matches=%d status=0x%x)",
+                matches, status]);
+        return NO;
+    }
+    uint32_t current = 0;
+    memcpy(&current, bytes + (matchOffset - (int)scanStart), sizeof(current));
+    uint32_t newFlags = current & ~(TC_CS_REQUIRE_LV | TC_CS_FORCED_LV);
+    if (newFlags == current) {
+        // Already not library-validation restricted.
+        return YES;
+    }
+    uint64_t aligned = (uint64_t)matchOffset & ~UINT64_C(7);
+    unsigned shift = (unsigned)(((uint64_t)matchOffset & 7) * 8);
+    uint64_t qword = 0;
+    if (!TCReadBuffer(aligned, &qword, sizeof(qword))) {
+        if (error) *error = TCSandboxError(35, @"could not read CS flags qword");
+        return NO;
+    }
+    uint64_t mask = UINT64_C(0xffffffff) << shift;
+    uint64_t updated = (qword & ~mask) | ((uint64_t)newFlags << shift);
+    if (!TCWrite64Checked(aligned, updated)) {
+        if (error) *error = TCSandboxError(36, @"could not clear CS_REQUIRE_LV");
+        return NO;
+    }
+    uint64_t verify = 0;
+    if (!TCReadBuffer(aligned, &verify, sizeof(verify)) ||
+        (uint32_t)((verify >> shift) & 0xffffffff) != newFlags) {
+        if (error) *error = TCSandboxError(37, @"CS flags readback mismatch");
+        return NO;
+    }
+    return YES;
 }

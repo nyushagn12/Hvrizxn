@@ -499,6 +499,7 @@ struct SileoPackagesTab: View {
                         HStack(spacing: 8) {
                             filterChip("All", active: !installedOnly && !upgradesOnly) {
                                 installedOnly = false; upgradesOnly = false
+                                selectedSection = "All"
                             }
                             filterChip("Installed", active: installedOnly) {
                                 installedOnly = true; upgradesOnly = false

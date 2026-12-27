@@ -108,6 +108,22 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
     return [list componentsJoinedByString:@":"];
 }
 
+static const char *TCHookMappedPath(const char *path, char *buffer, size_t size) {
+    TCHookRootInit();
+    if (!path) return path;
+    if (strncmp(path, "/var/jb", 7) == 0 &&
+        (path[7] == '\0' || path[7] == '/')) {
+        snprintf(buffer, size, "%s/rootfs/var/jb%s", gHookRoot, path + 7);
+        return buffer;
+    }
+    if (strncmp(path, "/var/mobile/TweakCore", 21) == 0 &&
+        (path[21] == '\0' || path[21] == '/')) {
+        snprintf(buffer, size, "%s%s", gHookRoot, path + 21);
+        return buffer;
+    }
+    return path;
+}
+
 static int tc_posix_spawn(pid_t *pid, const char *path,
                           const posix_spawn_file_actions_t *actions,
                           const posix_spawnattr_t *attr,
@@ -117,13 +133,15 @@ static int tc_posix_spawn(pid_t *pid, const char *path,
         char *const[], char *const[]) = NULL;
     if (!orig) orig = dlsym(RTLD_NEXT, "posix_spawn");
     if (!orig) return ENOSYS;
-    NSString *executable = path ? [NSString stringWithUTF8String:path] : @"";
+    char mappedBuf[PATH_MAX];
+    const char *mappedPath = TCHookMappedPath(path, mappedBuf, sizeof(mappedBuf));
+    NSString *executable = mappedPath ? [NSString stringWithUTF8String:mappedPath] : @"";
     if (!TCIsMobileSpawnTarget(executable))
-        return orig(pid, path, actions, attr, argv, envp);
+        return orig(pid, mappedPath, actions, attr, argv, envp);
 
     NSString *insert = TCInjectionListForExecutable(executable);
     if (!insert.length)
-        return orig(pid, path, actions, attr, argv, envp);
+        return orig(pid, mappedPath, actions, attr, argv, envp);
 
     NSMutableArray<NSString *> *envList = [NSMutableArray array];
     NSString *existingInsert = nil;
@@ -144,7 +162,7 @@ static int tc_posix_spawn(pid_t *pid, const char *path,
     char **newEnv = calloc(envList.count + 1, sizeof(char *));
     for (NSUInteger i = 0; i < envList.count; ++i)
         newEnv[i] = strdup(envList[i].UTF8String);
-    int rc = orig(pid, path, actions, attr, argv, newEnv);
+    int rc = orig(pid, mappedPath, actions, attr, argv, newEnv);
     for (NSUInteger i = 0; i < envList.count; ++i) free(newEnv[i]);
     free(newEnv);
     return rc;

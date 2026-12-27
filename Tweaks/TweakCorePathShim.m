@@ -265,36 +265,6 @@ int tc___rename(const char *from, const char *to) {
     return orig ? orig(f, t) : -1;
 }
 
-int tc_posix_spawn(pid_t *pid, const char *path,
-                   const posix_spawn_file_actions_t *actions,
-                   const posix_spawnattr_t *attr,
-                   char *const argv[], char *const envp[]) {
-    static int (*orig)(pid_t *, const char *,
-                       const posix_spawn_file_actions_t *,
-                       const posix_spawnattr_t *,
-                       char *const[], char *const[]) = NULL;
-    if (!orig) orig = dlsym(RTLD_NEXT, "posix_spawn");
-    return orig ? orig(pid, TCMappedPath(path), actions, attr, argv, envp) : ENOSYS;
-}
-
-int tc_posix_spawnp(pid_t *pid, const char *file,
-                    const posix_spawn_file_actions_t *actions,
-                    const posix_spawnattr_t *attr,
-                    char *const argv[], char *const envp[]) {
-    static int (*orig)(pid_t *, const char *,
-                       const posix_spawn_file_actions_t *,
-                       const posix_spawnattr_t *,
-                       char *const[], char *const[]) = NULL;
-    if (!orig) orig = dlsym(RTLD_NEXT, "posix_spawnp");
-    return orig ? orig(pid, TCMappedPath(file), actions, attr, argv, envp) : ENOSYS;
-}
-
-int tc_execve(const char *path, char *const argv[], char *const envp[]) {
-    static int (*orig)(const char *, char *const[], char *const[]) = NULL;
-    if (!orig) orig = dlsym(RTLD_NEXT, "execve");
-    return orig ? orig(TCMappedPath(path), argv, envp) : ENOSYS;
-}
-
 void *tc_dlopen(const char *path, int flags) {
     static void *(*orig)(const char *, int) = NULL;
     if (!orig) orig = dlsym(RTLD_NEXT, "dlopen");
@@ -336,7 +306,4 @@ __attribute__((used)) static struct {
     {(const void *)tc___mkdir, (const void *)__mkdir},
     {(const void *)tc___readlink, (const void *)__readlink},
     {(const void *)tc___rename, (const void *)__rename},
-    {(const void *)tc_posix_spawn, (const void *)posix_spawn},
-    {(const void *)tc_posix_spawnp, (const void *)posix_spawnp},
-    {(const void *)tc_execve, (const void *)execve},
 };

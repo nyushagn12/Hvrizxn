@@ -293,7 +293,7 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         preview = [preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         if (error) *error = TCDebError(1, [NSString stringWithFormat:
             @"not an ar/deb archive (size=%lu, magic=%@)",
-            (unsigned long)data.length, preview]));
+            (unsigned long)data.length, preview]);
         return nil;
     }
     NSMutableDictionary<NSString *, NSData *> *members = [NSMutableDictionary dictionary];

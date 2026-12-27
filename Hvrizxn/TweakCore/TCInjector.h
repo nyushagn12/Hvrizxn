@@ -9,6 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// memory is modified.
 @interface TCInjector : NSObject
 + (instancetype)shared;
+- (void)invalidateInjectionCache;
 - (BOOL)injectDylibAtPath:(NSString *)path
                    intoPID:(pid_t)pid
                  logBlock:(void (^ _Nullable)(NSString *line))logBlock

@@ -16,6 +16,7 @@ extern void TCTweakCoreWatcherLog(NSString *line);
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
+#import <sys/stat.h>
 #import <pthread.h>
 
 extern int proc_pidpath(int, void *, uint32_t);
@@ -25,6 +26,15 @@ static NSString *gTCCompatAliasRoot;
 static NSMutableSet<NSNumber *> *gTCSandboxPatchedPIDs;
 static NSMutableDictionary<NSNumber *, NSMutableSet<NSString *> *> *gTCInjectedPaths;
 static pthread_mutex_t gTCShimCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
+static NSString *TCInjectedKey(NSString *path) {
+    struct stat st = {0};
+    if (stat(path.fileSystemRepresentation, &st) == 0) {
+        return [NSString stringWithFormat:@"%@#%lld.%ld", path,
+            (long long)st.st_mtime, (long)st.st_size];
+    }
+    return path;
+}
 
 static NSError *TCInjectError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.Inject" code:code
@@ -162,6 +172,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
             [fm removeItemAtPath:dest error:nil];
             [fm copyItemAtPath:compat toPath:dest error:nil];
         }
+        chmod(dest.fileSystemRepresentation, 0755);
     }
     // Also place the real shim where rootless packages expect libsubstrate.
     NSString *substrate = [jbLib stringByAppendingPathComponent:@"libsubstrate.dylib"];
@@ -204,7 +215,8 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         }
         if (TCFastExecIsEnabled()) {
             pthread_mutex_lock(&gTCShimCacheLock);
-            BOOL alreadyInjected = [gTCInjectedPaths[@(pid)] containsObject:path];
+            BOOL alreadyInjected = [gTCInjectedPaths[@(pid)] containsObject:
+                TCInjectedKey(path)];
             pthread_mutex_unlock(&gTCShimCacheLock);
             if (alreadyInjected) {
                 skipped++;
@@ -407,7 +419,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
                 if (!gTCInjectedPaths) gTCInjectedPaths = [NSMutableDictionary dictionary];
                 NSMutableSet<NSString *> *set = gTCInjectedPaths[@(pid)];
                 if (!set) { set = [NSMutableSet set]; gTCInjectedPaths[@(pid)] = set; }
-                [set addObject:path];
+                [set addObject:TCInjectedKey(path)];
                 pthread_mutex_unlock(&gTCShimCacheLock);
             } else {
                 if (successList) [successList addObject:@(NO)];
@@ -439,6 +451,13 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         return NO;
     }
     return YES;
+}
+
+- (void)invalidateInjectionCache {
+    pthread_mutex_lock(&gTCShimCacheLock);
+    gTCInjectedPaths = nil;
+    gTCSandboxPatchedPIDs = nil;
+    pthread_mutex_unlock(&gTCShimCacheLock);
 }
 
 - (BOOL)injectDylibAtPath:(NSString *)path

@@ -224,7 +224,12 @@ static void TCWatcherPrepareRootEnvironmentIfNeeded(void) {
 
 static BOOL TCWatcherEnsureKernel(NSError **error) {
     TCKernel *k = TCKernel.shared;
-    if (k.ready) return YES;
+    if (k.ready) {
+        if (!atomic_load(&gTCSelfSandboxPatched)) TCWatcherEscapeSelfSandbox();
+        if (TCAdvancedExecIsEnabled() && !atomic_load(&gTCRootEnvPrepared))
+            TCWatcherPrepareRootEnvironmentIfNeeded();
+        return YES;
+    }
     k.logger = ^(NSString *line) { TCTweakCoreWatcherLog(line); };
     NSError *startError = nil;
     if (![k start:&startError]) {
@@ -316,6 +321,30 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             atomic_load(&gTCRealRootReady) ? 1 : 0,
             TCAdvancedExecRootEnvironmentStatus()];
     }
+    if ([trimmed isEqualToString:@"REINJECT"]) {
+        NSError *kernelError = nil;
+        if (!TCWatcherEnsureKernel(&kernelError))
+            return [NSString stringWithFormat:@"ERR %@",
+                kernelError.localizedDescription ?: @"KRW unavailable"];
+        [TCInjector.shared invalidateInjectionCache];
+        NSError *hookError = nil;
+        BOOL hookOK = [TCInjector.shared ensureSpringBoardHook:&hookError];
+        NSMutableString *out = [NSMutableString stringWithFormat:
+            @"OK hook=%d", hookOK];
+        if (!hookOK && hookError)
+            [out appendFormat:@" hook_error=%@", hookError.localizedDescription];
+        TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
+        if (prefs) {
+            NSError *pError = nil;
+            BOOL prefsOK = [TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
+                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                error:&pError];
+            [out appendFormat:@" prefs=%d", prefsOK];
+            if (!prefsOK && pError)
+                [out appendFormat:@" prefs_error=%@", pError.localizedDescription];
+        }
+        return out;
+    }
     if ([trimmed isEqualToString:@"CLEARLOG"]) {
         [@" " writeToFile:gTCWatcherLogPath atomically:YES
                  encoding:NSUTF8StringEncoding error:nil];
@@ -359,6 +388,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             error:&error];
         if (!ok) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"install failed"];
+        [TCInjector.shared invalidateInjectionCache];
         NSMutableString *injectInfo = [NSMutableString string];
         NSError *kernelError = nil;
         if (!TCWatcherEnsureKernel(&kernelError)) {
@@ -486,14 +516,17 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
                 kernelError.localizedDescription ?: @"KRW unavailable"];
         NSString *arg = [[trimmed substringFromIndex:7]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        NSArray<NSString *> *parts = [arg componentsSeparatedByString:@" "];
-        pid_t pid = (pid_t)atoi(parts.firstObject.UTF8String);
+        NSRange space = [arg rangeOfCharacterFromSet:
+            NSCharacterSet.whitespaceCharacterSet];
+        NSString *pidText = space.location == NSNotFound ? arg
+            : [arg substringToIndex:space.location];
+        pid_t pid = (pid_t)atoi(pidText.UTF8String);
         if (pid <= 1) return @"ERR invalid pid";
         NSError *error = nil;
         BOOL ok;
-        if (parts.count >= 2) {
-            NSString *dylib = [[parts subarrayWithRange:NSMakeRange(1, parts.count - 1)]
-                componentsJoinedByString:@" "];
+        if (space.location != NSNotFound) {
+            NSString *dylib = [[arg substringFromIndex:space.location]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             ok = [TCInjector.shared injectDylibAtPath:dylib intoPID:pid
                 logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:&error];
         } else {
@@ -613,11 +646,16 @@ static void TCWatcherStartSpringBoardMonitor(void) {
                                                DISPATCH_QUEUE_SERIAL);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
         0, 0, q);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                               3 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
     __block NSMutableArray<NSNumber *> *respawnTimes = [NSMutableArray array];
     __block NSMutableSet<NSNumber *> *injectedPIDs = [NSMutableSet set];
+    __block NSMutableDictionary<NSNumber *, NSNumber *> *failedAttemptTimes =
+        [NSMutableDictionary dictionary];
+    __block pid_t lastHookPID = 0;
+    __block time_t lastHookAttempt = 0;
     __block pid_t lastPrefsPID = 0;
+    __block time_t lastPrefsAttempt = 0;
     __block time_t lastAppSweep = 0;
     dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
@@ -625,66 +663,102 @@ static void TCWatcherStartSpringBoardMonitor(void) {
             if (TCAdvancedExecIsEnabled() && !atomic_load(&gTCRootEnvPrepared))
                 TCWatcherPrepareRootEnvironmentIfNeeded();
             if (TCWatcherSafeModeEnabled()) return;
-            pid_t known = atomic_load(&gTCLastSpringBoardPID);
+            time_t now = time(NULL);
             TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
             if (sb) {
-                if (sb.pid != known) {
+                pid_t known = atomic_load(&gTCLastSpringBoardPID);
+                BOOL changed = sb.pid != known;
+                if (changed) {
                     if (known != 0) {
-                        time_t now = time(NULL);
                         [respawnTimes addObject:@(now)];
                         NSMutableArray<NSNumber *> *keep = [NSMutableArray array];
                         for (NSNumber *t in respawnTimes)
                             if (now - t.longLongValue <= 120) [keep addObject:t];
                         respawnTimes = keep;
-                        atomic_store(&gTCLastSpringBoardPID, sb.pid);
                         if (respawnTimes.count >= 3) {
                             TCWatcherSetSafeMode(@"SpringBoard respawned 3 times within 120 seconds");
                             return;
                         }
                         TCTweakCoreWatcherLog([NSString stringWithFormat:
                             @"SpringBoard respawned (pid=%d); re-injecting TweakCore hook", sb.pid]);
-                        dispatch_async(gTCCommandQueue, ^{
-                            @autoreleasepool {
-                                NSError *error = nil;
-                                if (![TCInjector.shared ensureSpringBoardHook:&error])
-                                    TCTweakCoreWatcherLog([NSString stringWithFormat:
-                                        @"SpringBoard re-injection failed: %@",
-                                        error.localizedDescription ?: @"unknown"]);
-                            }
-                        });
-                    } else {
-                        atomic_store(&gTCLastSpringBoardPID, sb.pid);
                     }
+                    atomic_store(&gTCLastSpringBoardPID, sb.pid);
                 }
-            }
-            // Preferences: inject preference bundles and tweaks as soon as
-            // Settings launches, independent of DYLD_INSERT_LIBRARIES.
-            TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
-            if (prefs && prefs.pid != lastPrefsPID) {
-                lastPrefsPID = prefs.pid;
-                NSUInteger tweakCount = [TCDeb.shared registeredTweaks].count;
-                if (tweakCount > 0) {
+                BOOL hookDue = (sb.pid != lastHookPID) ||
+                    (lastHookAttempt != 0 && now - lastHookAttempt >= 15 && sb.pid == lastHookPID &&
+                     lastHookPID != 0);
+                // Only retry the same PID after a failed attempt; a successful
+                // injection updates lastHookPID and marks lastHookAttempt 0.
+                if (hookDue && (sb.pid != lastHookPID || lastHookAttempt != 0)) {
+                    lastHookPID = sb.pid;
+                    lastHookAttempt = now;
                     dispatch_async(gTCCommandQueue, ^{
                         @autoreleasepool {
                             NSError *error = nil;
-                            if (![TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
-                                logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
-                                error:&error])
+                            if (![TCInjector.shared ensureSpringBoardHook:&error]) {
                                 TCTweakCoreWatcherLog([NSString stringWithFormat:
-                                    @"Preferences injection failed: %@",
-                                    error.localizedDescription ?: @"unknown"]);
+                                    @"SpringBoard hook injection failed (pid=%d): %@",
+                                    sb.pid, error.localizedDescription ?: @"unknown"]);
+                            } else {
+                                // Mark success: lastHookAttempt reset so the retry
+                                // block below does not fire for this PID again.
+                                dispatch_async(q, ^{
+                                    if (lastHookPID == sb.pid) lastHookAttempt = 0;
+                                });
+                            }
                         }
                     });
                 }
+            } else {
+                lastHookPID = 0;
+                lastHookAttempt = 0;
+            }
+            // Preferences: inject preference bundles and tweaks whenever the
+            // process is new, or retry a failed injection after a short backoff.
+            TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
+            if (prefs) {
+                BOOL newPID = prefs.pid != lastPrefsPID;
+                BOOL retry = !newPID && lastPrefsAttempt != 0 &&
+                    now - lastPrefsAttempt >= 10;
+                if (newPID || retry) {
+                    lastPrefsPID = prefs.pid;
+                    lastPrefsAttempt = now;
+                    NSUInteger tweakCount = [TCDeb.shared registeredTweaks].count;
+                    if (newPID || tweakCount > 0) {
+                        dispatch_async(gTCCommandQueue, ^{
+                            @autoreleasepool {
+                                NSError *error = nil;
+                                BOOL ok = [TCInjector.shared injectRegisteredTweaksIntoPID:prefs.pid
+                                    logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
+                                    error:&error];
+                                if (!ok) {
+                                    TCTweakCoreWatcherLog([NSString stringWithFormat:
+                                        @"Preferences injection failed: %@",
+                                        error.localizedDescription ?: @"unknown"]);
+                                } else {
+                                    dispatch_async(q, ^{
+                                        if (lastPrefsPID == prefs.pid) lastPrefsAttempt = 0;
+                                    });
+                                }
+                            }
+                        });
+                    } else {
+                        lastPrefsAttempt = 0;
+                    }
+                }
+            } else {
+                lastPrefsPID = 0;
+                lastPrefsAttempt = 0;
             }
             // Inject matching tweaks into newly launched app bundles.
-            time_t now = time(NULL);
             if (now - lastAppSweep >= 3) {
                 lastAppSweep = now;
                 NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
                 NSMutableSet<NSNumber *> *live = [NSMutableSet set];
+                NSMutableArray<TCProcessInfo *> *pending = [NSMutableArray array];
                 for (TCProcessInfo *proc in procs) {
-                    [live addObject:@(proc.pid)];
+                    NSNumber *pidKey = @(proc.pid);
+                    [live addObject:pidKey];
                     if (proc.pid == getpid()) continue;
                     if ([proc.name isEqualToString:@"SpringBoard"] ||
                         [proc.name isEqualToString:@"Preferences"]) continue;
@@ -694,9 +768,18 @@ static void TCWatcherStartSpringBoardMonitor(void) {
                         if (!path || (![path containsString:@"/Applications/"] &&
                             ![path containsString:@"/Bundle/Application/"])) continue;
                     }
-                    if ([injectedPIDs containsObject:@(proc.pid)]) continue;
+                    @synchronized(injectedPIDs) {
+                        if ([injectedPIDs containsObject:pidKey]) continue;
+                    }
+                    NSNumber *failedAt = failedAttemptTimes[pidKey];
+                    if (failedAt && now - failedAt.longLongValue < 10) continue;
                     if (![TCInjector.shared hasMatchingTweakForProcess:proc]) continue;
-                    [injectedPIDs addObject:@(proc.pid)];
+                    @synchronized(injectedPIDs) {
+                        [injectedPIDs addObject:pidKey];
+                    }
+                    [pending addObject:proc];
+                }
+                for (TCProcessInfo *proc in pending) {
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
                         @"Injecting matching tweaks into %@ (pid=%d)", proc.name, proc.pid]);
                     dispatch_async(gTCCommandQueue, ^{
@@ -704,15 +787,30 @@ static void TCWatcherStartSpringBoardMonitor(void) {
                             NSError *error = nil;
                             if (![TCInjector.shared injectRegisteredTweaksIntoPID:proc.pid
                                 logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); }
-                                error:&error])
+                                error:&error]) {
+                                @synchronized(injectedPIDs) {
+                                    [injectedPIDs removeObject:@(proc.pid)];
+                                }
+                                dispatch_async(q, ^{
+                                    failedAttemptTimes[@(proc.pid)] = @(time(NULL));
+                                });
                                 TCTweakCoreWatcherLog([NSString stringWithFormat:
                                     @"App injection failed for %@: %@", proc.name,
                                     error.localizedDescription ?: @"unknown"]);
+                            } else {
+                                dispatch_async(q, ^{
+                                    [failedAttemptTimes removeObjectForKey:@(proc.pid)];
+                                });
+                            }
                         }
                     });
-                    break;
                 }
-                [injectedPIDs intersectSet:live];
+                @synchronized(injectedPIDs) {
+                    [injectedPIDs intersectSet:live];
+                }
+                for (NSNumber *key in failedAttemptTimes.allKeys)
+                    if (![live containsObject:key])
+                        [failedAttemptTimes removeObjectForKey:key];
             }
         }
     });

@@ -279,12 +279,18 @@ static NSData *TCLZ4Decompress(NSData *data, NSError **error) {
         ret = LZ4F_decompress(dctx, chunk, &dstSize, src + srcPos, &srcStep, NULL);
         if (LZ4F_isError(ret)) break;
         if (dstSize) [output appendBytes:chunk length:dstSize];
+        size_t beforePos = srcPos;
         srcPos += srcStep;
         if (output.length > (256U << 20)) { ret = (size_t)-1; break; }
+        if (srcStep == 0 && dstSize == 0) {
+            ret = (size_t)-1;
+            break;
+        }
         if (ret == 0 && srcPos < srcSize) {
             // concatenated frames
             LZ4F_resetDecompressionContext(dctx);
         }
+        if (srcPos == beforePos && dstSize == 0) break;
     }
     free(chunk);
     LZ4F_freeDecompressionContext(dctx);

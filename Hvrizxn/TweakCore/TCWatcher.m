@@ -39,6 +39,7 @@ static _Atomic BOOL gTCShuttingDown = NO;
 static _Atomic int gTCClientCount = 0;
 static time_t gTCWatcherStartTime = 0;
 static _Atomic pid_t gTCLastSpringBoardPID = 0;
+static BOOL TCWatcherSafeModeEnabled(void);
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -202,6 +203,36 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             data = [data subdataWithRange:NSMakeRange(data.length - 512 * 1024, 512 * 1024)];
         return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
                     : @"";
+    }
+    if ([trimmed isEqualToString:@"SELFTEST"]) {
+        NSMutableString *out = [NSMutableString stringWithString:@"OK\n"];
+        TCKernel *k = TCKernel.shared;
+        [out appendFormat:@"kernel_ready=%d profile=%@ slide=0x%llx base=0x%llx\n",
+            k.ready, k.profileIdentifier ?: @"none", k.kernelSlide, k.kernelBase];
+        TCVirtualFS *vfs = TCVirtualFS.shared;
+        BOOL writable = [NSFileManager.defaultManager isWritableFileAtPath:vfs.rootPath];
+        [out appendFormat:@"root=%@ real_system_path=%d writable=%d\n",
+            vfs.rootPath, vfs.usingRealSystemPath, writable];
+        NSArray *tweaks = [TCDeb.shared registeredTweaks];
+        [out appendFormat:@"installed=%lu tweaks=%lu safe_mode=%d\n",
+            (unsigned long)[TCDeb.shared installedPackages].count,
+            (unsigned long)tweaks.count,
+            TCWatcherSafeModeEnabled() ? 1 : 0];
+        TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
+        if (sb) [out appendFormat:@"springboard_pid=%d uid=%u\n", sb.pid, sb.uid];
+        else [out appendString:@"springboard_pid=missing\n"];
+        TCProcessInfo *prefs = [TCProcess.shared processNamed:@"Preferences"];
+        if (prefs) [out appendFormat:@"preferences_pid=%d uid=%u\n", prefs.pid, prefs.uid];
+        else [out appendString:@"preferences_pid=missing\n"];
+        for (NSString *shim in @[@"TweakCorePathShim.dylib", @"TweakCoreCompat.dylib",
+                                 @"TweakCoreHook.dylib", @"TweakCorePrefsLoader.dylib",
+                                 @"TweakCoreRemoteCall.dylib"]) {
+            NSString *sp = [vfs.rootPath stringByAppendingPathComponent:
+                [@"Shims" stringByAppendingPathComponent:shim]];
+            [out appendFormat:@"shim_%@=%d\n", shim,
+                [NSFileManager.defaultManager fileExistsAtPath:sp] ? 1 : 0];
+        }
+        return out;
     }
     if ([trimmed isEqualToString:@"CLEARLOG"]) {
         [@" " writeToFile:gTCWatcherLogPath atomically:YES

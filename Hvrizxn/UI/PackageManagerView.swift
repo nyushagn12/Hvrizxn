@@ -757,6 +757,30 @@ struct SileoSettingsTab: View {
                         .buttonStyle(.plain)
                     }
 
+                    SileoSectionTitle(title: "Self-Test")
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            model.runSelfTest()
+                        } label: {
+                            Label("Run Runner Self-Test", systemImage: "stethoscope")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(SileoTheme.accent.opacity(0.20))
+                                .foregroundStyle(SileoTheme.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        if !model.diagnosticText.isEmpty {
+                            Text(model.diagnosticText)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(SileoTheme.secondaryText)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .sileoCard(padding: 14)
+
                     SileoSectionTitle(title: "Trust Converter")
                         .padding(.top, 4)
                     VStack(alignment: .leading, spacing: 11) {

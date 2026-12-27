@@ -7,6 +7,7 @@
 #import <string.h>
 #import <unistd.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
 #import <fcntl.h>
 #import <dlfcn.h>
 
@@ -101,6 +102,9 @@ static uint64_t TCCallSymbol(const char *name, uint64_t *args, int argc) {
                             uint64_t, uint64_t, uint64_t, uint64_t);
     return ((Fn8)sym)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
 }
+
+static NSMutableArray<JSContext *> *gTCJSContexts;
+static NSInteger gTCJSTimerSequence = 0;
 
 static void TCInstallAPI(JSContext *context, NSString *scriptName) {
     __weak JSContext *weakCtx = context;
@@ -232,6 +236,32 @@ static void TCInstallAPI(JSContext *context, NSString *scriptName) {
         return TCUInt64ToJS(TCCallSymbol(name.UTF8String, callArgs, 8), weakCtx);
     };
     context[@"Native"] = native;
+    context[@"setTimeout"] = ^(JSValue *fn, double delayMs) {
+        if (![fn isObject] || ![fn isFunction]) return @0;
+        NSInteger ident = ++gTCJSTimerSequence;
+        int64_t delay = (int64_t)MAX(0.0, MIN(delayMs, 600000.0)) * NSEC_PER_MSEC;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool { [fn callWithArguments:@[]]; }
+        });
+        return @(ident);
+    };
+    context[@"setInterval"] = ^(JSValue *fn, double delayMs) {
+        if (![fn isObject] || ![fn isFunction]) return @0;
+        NSInteger ident = ++gTCJSTimerSequence;
+        int64_t delay = (int64_t)MAX(50.0, MIN(delayMs, 600000.0)) * NSEC_PER_MSEC;
+        dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
+            0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(source, dispatch_time(DISPATCH_TIME_NOW, delay),
+                                  (uint64_t)delay, (uint64_t)delay / 10 + 1);
+        dispatch_source_set_event_handler(source, ^{
+            @autoreleasepool { [fn callWithArguments:@[]]; }
+        });
+        dispatch_resume(source);
+        return @(ident);
+    };
+    context[@"clearTimeout"] = ^(id ident) { (void)ident; };
+    context[@"clearInterval"] = ^(id ident) { (void)ident; };
     context.exceptionHandler = ^(JSContext *ctx, JSValue *exception) {
         TCRemoteLog([NSString stringWithFormat:@"[%@] JS exception: %@",
             scriptName, exception ? [exception toString] : @"unknown"]);
@@ -268,6 +298,8 @@ static void TCRunRemoteTweaks(void) {
                 if (!code.length) continue;
                 JSContext *ctx = [[JSContext alloc] init];
                 TCInstallAPI(ctx, path.lastPathComponent);
+                if (!gTCJSContexts) gTCJSContexts = [NSMutableArray array];
+                [gTCJSContexts addObject:ctx];
                 [ctx evaluateScript:code];
                 if (ctx.exception)
                     TCRemoteLog([NSString stringWithFormat:

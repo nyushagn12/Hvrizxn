@@ -49,6 +49,7 @@ final class AppModel: ObservableObject {
     @Published var queueStatus = ""
     @Published var repoPackageCounts: [String: Int] = [:]
     @Published var safeMode: Bool = false
+    @Published var diagnosticText: String = ""
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Hvrizxn",
@@ -83,6 +84,21 @@ final class AppModel: ObservableObject {
 
     var installedPackageIDs: Set<String> {
         Set(installed.map(\.packageID))
+    }
+
+    func runSelfTest() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watcher = TCWatcher.shared()
+            if !watcher.tcEnsureRunning() {
+                DispatchQueue.main.async { self.diagnosticText = "Watcher is not reachable" }
+                return
+            }
+            let response = watcher.tcSend("SELFTEST") ?? "No response"
+            DispatchQueue.main.async {
+                self.diagnosticText = response
+                self.appendLog("Self-test: \(response.replacingOccurrences(of: "\n", with: " "))")
+            }
+        }
     }
 
     func refreshSafeMode() {

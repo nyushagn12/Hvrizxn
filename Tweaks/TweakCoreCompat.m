@@ -114,6 +114,17 @@ void *MSFindSymbol(void *image, const char *name) {
     return sym;
 }
 
+static BOOL TCClassHasOwnInstanceMethod(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; ++i) {
+        if (method_getName(methods[i]) == sel) { found = YES; break; }
+    }
+    if (methods) free(methods);
+    return found;
+}
+
 void MSHookMessageEx(Class cls, SEL sel, IMP replacement, IMP *result) {
     if (!cls || !sel || !replacement) return;
     Method method = class_getInstanceMethod(cls, sel);
@@ -121,10 +132,17 @@ void MSHookMessageEx(Class cls, SEL sel, IMP replacement, IMP *result) {
         // Try the metaclass for class methods.
         Class meta = object_getClass(cls);
         if (meta) method = class_getInstanceMethod(meta, sel);
+        if (method) cls = meta;
     }
     if (!method) return;
     IMP original = method_getImplementation(method);
     if (result) *result = original;
+    if (!TCClassHasOwnInstanceMethod(cls, sel)) {
+        // Hooking an inherited method: add an override on the requested class
+        // so sibling classes keep the original behavior.
+        const char *types = method_getTypeEncoding(method);
+        if (types && class_addMethod(cls, sel, replacement, types)) return;
+    }
     method_setImplementation(method, replacement);
 }
 

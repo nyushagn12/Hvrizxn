@@ -149,6 +149,30 @@ char *tc_realpath(const char *path, char *resolved) {
     return orig ? orig(TCMappedPath(path), resolved) : NULL;
 }
 
+int tc_faccessat(int fd, const char *path, int mode, int flags) {
+    static int (*orig)(int, const char *, int, int) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "faccessat");
+    return orig ? orig(fd, TCMappedPath(path), mode, flags) : -1;
+}
+
+int tc_unlinkat(int fd, const char *path, int flags) {
+    static int (*orig)(int, const char *, int) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "unlinkat");
+    return orig ? orig(fd, TCMappedPath(path), flags) : -1;
+}
+
+int tc_mkdirat(int fd, const char *path, mode_t mode) {
+    static int (*orig)(int, const char *, mode_t) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "mkdirat");
+    return orig ? orig(fd, TCMappedPath(path), mode) : -1;
+}
+
+int tc_renameat(int fromfd, const char *from, int tofd, const char *to) {
+    static int (*orig)(int, const char *, int, const char *) = NULL;
+    if (!orig) orig = dlsym(RTLD_NEXT, "renameat");
+    return orig ? orig(fromfd, TCMappedPath(from), tofd, TCMappedPath(to)) : -1;
+}
+
 __attribute__((used)) static struct {
     const void *replacement;
     const void *replacee;
@@ -168,4 +192,8 @@ __attribute__((used)) static struct {
     {(const void *)tc_rename, (const void *)rename},
     {(const void *)tc_rmdir, (const void *)rmdir},
     {(const void *)tc_realpath, (const void *)realpath},
+    {(const void *)tc_faccessat, (const void *)faccessat},
+    {(const void *)tc_unlinkat, (const void *)unlinkat},
+    {(const void *)tc_mkdirat, (const void *)mkdirat},
+    {(const void *)tc_renameat, (const void *)renameat},
 };

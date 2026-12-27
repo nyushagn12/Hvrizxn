@@ -172,6 +172,24 @@ static NSString *TCWatcherStatusLine(void) {
         getpid(), (long)(time(NULL) - gTCWatcherStartTime)];
 }
 
+static BOOL TCWatcherEnsureKernel(NSError **error) {
+    TCKernel *k = TCKernel.shared;
+    if (k.ready) return YES;
+    k.logger = ^(NSString *line) { TCTweakCoreWatcherLog(line); };
+    NSError *startError = nil;
+    if (![k start:&startError]) {
+        if (error) *error = startError;
+        return NO;
+    }
+    NSError *hookError = nil;
+    if (![TCInjector.shared ensureSpringBoardHook:&hookError])
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"SpringBoard hook after auto-start failed: %@",
+            hookError.localizedDescription ?: @"unknown"]);
+    TCWatcherWriteState(@"ready");
+    return YES;
+}
+
 static NSString *TCWatcherDispatchCommand(NSString *command) {
     NSString *trimmed = [command stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -227,6 +245,12 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         if (!ok) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"install failed"];
         NSMutableString *injectInfo = [NSMutableString string];
+        NSError *kernelError = nil;
+        if (!TCWatcherEnsureKernel(&kernelError)) {
+            [injectInfo appendFormat:@"\nkernel_error=%@",
+                kernelError.localizedDescription ?: @"KRW unavailable"];
+            return [@"OK installed" stringByAppendingString:injectInfo];
+        }
         NSError *sbInjectError = nil;
         TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
         BOOL sbOK = sb ? [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
@@ -341,6 +365,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         return out;
     }
     if ([trimmed hasPrefix:@"INJECT "]) {
+        NSError *kernelError = nil;
+        if (!TCWatcherEnsureKernel(&kernelError))
+            return [NSString stringWithFormat:@"ERR %@",
+                kernelError.localizedDescription ?: @"KRW unavailable"];
         NSString *arg = [[trimmed substringFromIndex:7]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSArray<NSString *> *parts = [arg componentsSeparatedByString:@" "];
@@ -362,6 +390,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         return @"OK injected";
     }
     if ([trimmed isEqualToString:@"INJECTALL"]) {
+        NSError *kernelError = nil;
+        if (!TCWatcherEnsureKernel(&kernelError))
+            return [NSString stringWithFormat:@"ERR %@",
+                kernelError.localizedDescription ?: @"KRW unavailable"];
         NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
         NSUInteger okCount = 0;
         for (TCProcessInfo *proc in procs) {
@@ -393,6 +425,10 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         return @"OK safe mode updated";
     }
     if ([trimmed isEqualToString:@"RESPRING"]) {
+        NSError *kernelError = nil;
+        if (!TCWatcherEnsureKernel(&kernelError))
+            return [NSString stringWithFormat:@"ERR %@",
+                kernelError.localizedDescription ?: @"KRW unavailable"];
         NSError *error = nil;
         if (![TCInjector.shared respringSpringBoard:&error])
             return [NSString stringWithFormat:@"ERR %@",

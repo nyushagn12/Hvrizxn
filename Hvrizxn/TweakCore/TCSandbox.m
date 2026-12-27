@@ -6,9 +6,6 @@
 #import <string.h>
 #import <unistd.h>
 
-@interface TCSandboxEscape ()
-@end
-
 static NSError *TCSandboxError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.Sandbox" code:code
         userInfo:@{NSLocalizedDescriptionKey: message ?: @"sandbox escape failed"}];

@@ -17,8 +17,9 @@ void TCFastExecReload(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:TCFastExecConfigPath()];
     NSInteger backend = kTCBackendAdvanced;
     if ([d isKindOfClass:NSDictionary.class]) {
-        NSString *name = [d[@"backend"] isKindOfClass:NSString.class]
-            ? d[@"backend"].lowercaseString : nil;
+        id rawName = d[@"backend"];
+        NSString *name = [rawName isKindOfClass:NSString.class]
+            ? [(NSString *)rawName lowercaseString] : nil;
         if ([name isEqualToString:@"terminus"] || [name isEqualToString:@"classic"])
             backend = kTCBackendTerminus;
         else if ([name isEqualToString:@"fastexec"] || [name isEqualToString:@"fast"])

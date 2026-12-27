@@ -19,5 +19,8 @@ FOUNDATION_EXPORT BOOL TCSandboxGrantRootAccessToPID(pid_t pid,
 FOUNDATION_EXPORT BOOL TCDisableLibraryValidation(pid_t pid,
                                                   uint64_t procAddress,
                                                   NSError **error);
+/// AdvancedExec: establishes real /var/jb and /var/mobile/TweakCore links
+/// using the sandbox escape and APFS inode metadata. Experimental and fail-closed.
+FOUNDATION_EXPORT BOOL TCAdvancedExecPrepareRootEnvironment(NSError **error);
 
 NS_ASSUME_NONNULL_END

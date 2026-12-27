@@ -186,6 +186,16 @@ static void TCWatcherEscapeSelfSandbox(void) {
             @"Sandbox self-escape unavailable: %@",
             error.localizedDescription ?: @"unknown"]);
     }
+    if (TCAdvancedExecIsEnabled()) {
+        NSError *rootError = nil;
+        if (TCAdvancedExecPrepareRootEnvironment(&rootError)) {
+            TCTweakCoreWatcherLog(@"AdvancedExec root environment ready (/var/jb)");
+        } else {
+            TCTweakCoreWatcherLog([NSString stringWithFormat:
+                @"AdvancedExec root environment: %@",
+                rootError.localizedDescription ?: @"unavailable"]);
+        }
+    }
 }
 
 static BOOL TCWatcherEnsureKernel(NSError **error) {
@@ -223,9 +233,12 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
     if ([trimmed hasPrefix:@"BACKEND "]) {
         NSString *arg = [[trimmed substringFromIndex:8]
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        BOOL fast = [arg caseInsensitiveCompare:@"FAST"] == NSOrderedSame ||
-                    [arg caseInsensitiveCompare:@"FASTEXEC"] == NSOrderedSame;
-        TCFastExecSetEnabled(fast);
+        NSInteger index = 0;
+        if ([arg caseInsensitiveCompare:@"CLASSIC"] == NSOrderedSame ||
+            [arg caseInsensitiveCompare:@"TERMINUS"] == NSOrderedSame) index = 2;
+        else if ([arg caseInsensitiveCompare:@"FAST"] == NSOrderedSame ||
+                 [arg caseInsensitiveCompare:@"FASTEXEC"] == NSOrderedSame) index = 1;
+        TCFastExecSetBackendIndex(index);
         TCTweakCoreWatcherLog([NSString stringWithFormat:
             @"Backend switched to %@", TCFastExecBackendName()]);
         return [NSString stringWithFormat:@"OK backend=%@", TCFastExecBackendName()];
@@ -269,6 +282,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
     if ([trimmed isEqualToString:@"EXPLOIT"]) {
         TCKernel *k = TCKernel.shared;
         if (k.ready) {
+            TCWatcherEscapeSelfSandbox();
             NSError *hookError = nil;
             if (![TCInjector.shared ensureSpringBoardHook:&hookError])
                 TCTweakCoreWatcherLog([NSString stringWithFormat:

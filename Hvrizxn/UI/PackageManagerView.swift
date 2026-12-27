@@ -685,29 +685,34 @@ struct SileoSettingsTab: View {
                 LazyVStack(spacing: 12) {
                     SileoSectionTitle(title: "TweakCore")
                     VStack(spacing: 0) {
-                        HStack(spacing: 11) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(SileoTheme.accent.opacity(0.18))
-                                    .frame(width: 29, height: 29)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
                                 Image(systemName: "bolt.fill")
                                     .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(SileoTheme.accent)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("FastExec (Experimental)")
+                                Text("Execution Backend")
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(.white)
-                                Text(model.fastExec ? "Faster Terminus fork active" : "Classic Terminus path")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(SileoTheme.tertiaryText)
+                                if model.backendIndex != 2 {
+                                    SileoPill(text: "EXPERIMENTAL", color: SileoTheme.accent)
+                                }
                             }
-                            Spacer()
-                            Toggle("", isOn: Binding(
-                                get: { model.fastExec },
-                                set: { model.setFastExec($0) }))
-                                .labelsHidden()
-                                .tint(SileoTheme.accent)
+                            Picker("Backend", selection: Binding(
+                                get: { model.backendIndex },
+                                set: { model.setBackendIndex($0) })) {
+                                Text("AdvancedExec").tag(0)
+                                Text("FastExec").tag(1)
+                                Text("Terminus").tag(2)
+                            }
+                            .pickerStyle(.segmented)
+                            .tint(SileoTheme.accent)
+                            Text(model.backendIndex == 0
+                                 ? "FastExec plus root access setup: /var/jb link, sandbox escape and library-validation clearing."
+                                 : model.backendIndex == 1
+                                 ? "Faster Terminus fork with caches and the fast install pipeline."
+                                 : "Classic Terminus timing and conservative install path.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(SileoTheme.tertiaryText)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 10)
@@ -804,6 +809,31 @@ struct SileoSettingsTab: View {
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(SileoTheme.secondaryText)
                                 .textSelection(.enabled)
+                        }
+                        Button {
+                            model.refreshWatcherLogs()
+                        } label: {
+                            Label("Load Watcher Logs", systemImage: "doc.text.magnifyingglass")
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(SileoTheme.cardRaised)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        if !model.watcherLogs.isEmpty {
+                            ScrollView {
+                                Text(model.watcherLogs)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(SileoTheme.secondaryText)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxHeight: 180)
+                            .padding(10)
+                            .background(SileoTheme.cardRaised)
+                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
                     }
                     .sileoCard(padding: 14)

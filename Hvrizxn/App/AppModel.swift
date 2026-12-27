@@ -50,7 +50,8 @@ final class AppModel: ObservableObject {
     @Published var repoPackageCounts: [String: Int] = [:]
     @Published var safeMode: Bool = false
     @Published var diagnosticText: String = ""
-    @Published var fastExec: Bool = true
+    @Published var watcherLogs: String = ""
+    @Published var backendIndex: Int = 0
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Hvrizxn",
@@ -60,10 +61,10 @@ final class AppModel: ObservableObject {
                    subtitle: "Rootless tweaks and themes"),
         RepoSource(name: "Chariz", url: "https://repo.chariz.com/",
                    subtitle: "Popular rootless repository"),
-        RepoSource(name: "BigBoss", url: "https://apt.thebigboss.org/repofiles/cydia/",
-                   subtitle: "Classic Cydia repository"),
-        RepoSource(name: "Bingner", url: "https://apt.bingner.com/",
-                   subtitle: "Procursus / rootless packages"),
+        RepoSource(name: "Dynastic", url: "https://repo.dynastic.co/",
+                   subtitle: "Community tweaks repository"),
+        RepoSource(name: "Packix", url: "https://repo.packix.com/",
+                   subtitle: "Tweaks and themes repository"),
     ]
 
     private static let repoDefaultsKey = "com.hvrizxn.sources.v2"
@@ -71,7 +72,7 @@ final class AppModel: ObservableObject {
     init() {
         _ = try? TCVirtualFS.shared().prepareDirectories()
         TCFastExecReload()
-        fastExec = TCFastExecIsEnabled()
+        backendIndex = Int(TCFastExecBackendIndex())
         loadSources()
         refreshInstalled()
         refreshSafeMode()
@@ -97,23 +98,42 @@ final class AppModel: ObservableObject {
                 return
             }
             let response = watcher.tcSend("SELFTEST") ?? "No response"
+            let logs = watcher.tcSend("LOGS") ?? ""
+            let lines = logs.components(separatedBy: "\n")
+            let tail = lines.count > 40 ? Array(lines.suffix(40)).joined(separator: "\n") : logs
             DispatchQueue.main.async {
                 self.diagnosticText = response
+                self.watcherLogs = tail
                 self.appendLog("Self-test: \(response.replacingOccurrences(of: "\n", with: " "))")
             }
         }
     }
 
-    func setFastExec(_ enabled: Bool) {
-        fastExec = enabled
-        TCFastExecSetEnabled(enabled)
+    func setBackendIndex(_ index: Int) {
+        let clamped = max(0, min(2, index))
+        backendIndex = clamped
+        TCFastExecSetBackendIndex(clamped)
+        let command = clamped == 0 ? "BACKEND ADVANCED"
+            : clamped == 1 ? "BACKEND FAST" : "BACKEND CLASSIC"
         DispatchQueue.global(qos: .userInitiated).async {
             let watcher = TCWatcher.shared()
             if watcher.tcEnsureRunning() {
-                _ = watcher.tcSend(enabled ? "BACKEND FAST" : "BACKEND CLASSIC")
+                _ = watcher.tcSend(command)
             }
         }
-        appendLog("Backend: \(enabled ? "FastExec (experimental)" : "Terminus classic")")
+        let name = clamped == 0 ? "AdvancedExec (experimental)"
+            : clamped == 1 ? "FastExec (experimental)" : "Terminus classic"
+        appendLog("Backend: \(name)")
+    }
+
+    func refreshWatcherLogs() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watcher = TCWatcher.shared()
+            let logs = watcher.tcEnsureRunning() ? (watcher.tcSend("LOGS") ?? "") : ""
+            let lines = logs.components(separatedBy: "\n")
+            let tail = lines.count > 60 ? Array(lines.suffix(60)).joined(separator: "\n") : logs
+            DispatchQueue.main.async { self.watcherLogs = tail }
+        }
     }
 
     func refreshSafeMode() {
@@ -203,7 +223,7 @@ final class AppModel: ObservableObject {
         isExploiting = true
         lastError = nil
         statusText = "Running Terminus exploit…"
-        appendLog("Backend: \(TCFastExecIsEnabled() ? "FastExec (experimental)" : "Terminus classic")")
+        appendLog("Backend: \(TCFastExecBackendName())")
         appendLog("Starting TweakCore watcher…")
         DispatchQueue.global(qos: .userInitiated).async {
             let watcher = TCWatcher.shared()
@@ -611,7 +631,11 @@ final class AppModel: ObservableObject {
                     defer { semaphore.signal() }
                     if let http = response as? HTTPURLResponse,
                        !(200..<300).contains(http.statusCode) {
-                        failureText = "HTTP \(http.statusCode) for \(remoteURL.absoluteString)"
+                        if http.statusCode == 418 {
+                            failureText = "HTTP 418: this repository requires a modern package manager login/purchase (Havoc paid package). Free packages and other sources are available."
+                        } else {
+                            failureText = "HTTP \(http.statusCode) for \(remoteURL.absoluteString)"
+                        }
                         return
                     }
                     if let error = error {
@@ -676,6 +700,15 @@ final class AppModel: ObservableObject {
             if !ok { ok = TCDeb.shared().tcInstall(installPath) }
             DispatchQueue.main.async {
                 if ok {
+                    if let response = response {
+                        for line in response.components(separatedBy: "\n") {
+                            if line.contains("_inject=0") || line.contains("_error=") ||
+                               line.contains("kernel_error=") {
+                                self.appendLog("TweakCore: \(line)")
+                                self.lastError = line
+                            }
+                        }
+                    }
                     completion(.success(()))
                 } else {
                     var message = response ?? "Install failed"

@@ -2,8 +2,11 @@
 #import "TCVirtualFS.h"
 #import <stdatomic.h>
 
-static _Atomic BOOL gFastExecEnabled = YES;
-static _Atomic BOOL gFastExecLoaded = NO;
+static const NSInteger kTCBackendAdvanced = 0;
+static const NSInteger kTCBackendFast = 1;
+static const NSInteger kTCBackendTerminus = 2;
+static _Atomic NSInteger gTCBackend = kTCBackendAdvanced;
+static _Atomic BOOL gTCBackendLoaded = NO;
 
 static NSString *TCFastExecConfigPath(void) {
     return [TCVirtualFS.shared.rootPath stringByAppendingPathComponent:
@@ -12,23 +15,34 @@ static NSString *TCFastExecConfigPath(void) {
 
 void TCFastExecReload(void) {
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:TCFastExecConfigPath()];
-    if ([d isKindOfClass:NSDictionary.class] && d[@"fast_exec"] != nil) {
-        atomic_store(&gFastExecEnabled, [d[@"fast_exec"] boolValue]);
-    } else {
-        atomic_store(&gFastExecEnabled, YES);
+    NSInteger backend = kTCBackendAdvanced;
+    if ([d isKindOfClass:NSDictionary.class]) {
+        NSString *name = [d[@"backend"] isKindOfClass:NSString.class]
+            ? d[@"backend"].lowercaseString : nil;
+        if ([name isEqualToString:@"terminus"] || [name isEqualToString:@"classic"])
+            backend = kTCBackendTerminus;
+        else if ([name isEqualToString:@"fastexec"] || [name isEqualToString:@"fast"])
+            backend = kTCBackendFast;
+        else if ([name isEqualToString:@"advancedexec"] || [name isEqualToString:@"advanced"])
+            backend = kTCBackendAdvanced;
+        else if (d[@"fast_exec"] != nil)
+            backend = [d[@"fast_exec"] boolValue] ? kTCBackendFast : kTCBackendTerminus;
     }
-    atomic_store(&gFastExecLoaded, YES);
+    atomic_store(&gTCBackend, backend);
+    atomic_store(&gTCBackendLoaded, YES);
 }
 
-BOOL TCFastExecIsEnabled(void) {
-    if (!atomic_load(&gFastExecLoaded)) TCFastExecReload();
-    return atomic_load(&gFastExecEnabled);
+NSInteger TCFastExecBackendIndex(void) {
+    if (!atomic_load(&gTCBackendLoaded)) TCFastExecReload();
+    return atomic_load(&gTCBackend);
 }
 
-void TCFastExecSetEnabled(BOOL enabled) {
-    atomic_store(&gFastExecEnabled, enabled);
-    atomic_store(&gFastExecLoaded, YES);
-    NSDictionary *state = @{@"fast_exec": @(enabled)};
+void TCFastExecSetBackendIndex(NSInteger index) {
+    if (index < 0 || index > 2) index = kTCBackendAdvanced;
+    atomic_store(&gTCBackend, index);
+    atomic_store(&gTCBackendLoaded, YES);
+    NSString *name = index == 0 ? @"advancedexec" : index == 1 ? @"fastexec" : @"terminus";
+    NSDictionary *state = @{@"backend": name, @"fast_exec": @(index != 2)};
     NSString *path = TCFastExecConfigPath();
     [[NSFileManager defaultManager] createDirectoryAtPath:
         [path stringByDeletingLastPathComponent] withIntermediateDirectories:YES
@@ -36,6 +50,21 @@ void TCFastExecSetEnabled(BOOL enabled) {
     [state writeToFile:path atomically:YES];
 }
 
+BOOL TCFastExecIsEnabled(void) {
+    return TCFastExecBackendIndex() != kTCBackendTerminus;
+}
+
+BOOL TCAdvancedExecIsEnabled(void) {
+    return TCFastExecBackendIndex() == kTCBackendAdvanced;
+}
+
+void TCFastExecSetEnabled(BOOL enabled) {
+    TCFastExecSetBackendIndex(enabled ? kTCBackendFast : kTCBackendTerminus);
+}
+
 NSString *TCFastExecBackendName(void) {
-    return TCFastExecIsEnabled() ? @"FastExec" : @"Terminus";
+    NSInteger index = TCFastExecBackendIndex();
+    if (index == 0) return @"AdvancedExec";
+    if (index == 1) return @"FastExec";
+    return @"Terminus";
 }

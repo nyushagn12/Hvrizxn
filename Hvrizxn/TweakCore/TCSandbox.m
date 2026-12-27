@@ -2,6 +2,8 @@
 #import "TCKernel.h"
 #import "TCProcess.h"
 #import "TCVirtualFS.h"
+#import <fcntl.h>
+#import <sys/stat.h>
 #import <sys/stat.h>
 #import <string.h>
 #import <errno.h>
@@ -156,76 +158,82 @@ static BOOL TCGrantRootToLabel(uint64_t label, NSError **error) {
         return NO;
     }
     const char *newClass = "com.apple.app-sandbox.read-write";
-    for (int i = 0; i < 9; ++i) {
-        uint64_t classNodePtr = extSet.type_buckets[i];
-        if (!TCIsKernelPointer(classNodePtr)) continue;
-        TCExtensionClassNode node = {0};
-        if (!TCReadBuffer(classNodePtr, &node, sizeof(node))) continue;
-        if (!TCIsKernelPointer(node.class_name)) continue;
-        char className[128] = {0};
-        if (!TCReadBuffer(node.class_name, className, sizeof(className) - 1)) continue;
-        if (!strstr(className, "com.apple.sandbox.container")) continue;
-        if (!TCIsKernelPointer(node.ext_list_head)) continue;
-        uint64_t extPtr = node.ext_list_head;
-        TCExtension ext = {0};
-        if (!TCReadBuffer(extPtr, &ext, sizeof(ext))) continue;
-        if (!TCIsKernelPointer(ext.data_ptr)) continue;
-        if (ext.path_len == 0 || ext.path_len > 0x10000) continue;
+    BOOL applied = NO;
+    for (int pass = 0; pass < 2 && !applied; ++pass) {
+        for (int i = 0; i < 9 && !applied; ++i) {
+            uint64_t classNodePtr = extSet.type_buckets[i];
+            if (!TCIsKernelPointer(classNodePtr)) continue;
+            TCExtensionClassNode node = {0};
+            if (!TCReadBuffer(classNodePtr, &node, sizeof(node))) continue;
+            if (!TCIsKernelPointer(node.class_name)) continue;
+            char className[128] = {0};
+            if (!TCReadBuffer(node.class_name, className, sizeof(className) - 1)) continue;
+            BOOL isContainer = strstr(className, "com.apple.sandbox.container") != NULL;
+            if (pass == 0 && !isContainer) continue;
+            if (pass == 1 && isContainer) continue;
+            if (!TCIsKernelPointer(node.ext_list_head)) continue;
+            uint64_t extPtr = node.ext_list_head;
+            TCExtension ext = {0};
+            if (!TCReadBuffer(extPtr, &ext, sizeof(ext))) continue;
+            if (!TCIsKernelPointer(ext.data_ptr)) continue;
+            if (ext.path_len == 0 || ext.path_len > 0x10000) continue;
 
-        // Save originals for rollback if a write fails midway.
-        uint8_t originalPath[48] = {0};
-        if (!TCReadBuffer(ext.data_ptr, originalPath, sizeof(originalPath))) continue;
-        TCExtensionClassNode originalNode = node;
-        uint8_t originalExtensionTail[16] = {0};
-        if (!TCReadBuffer(extPtr + 0x50, originalExtensionTail,
-                          sizeof(originalExtensionTail))) continue;
-        uint64_t originalBucket0 = extSet.type_buckets[0];
+            uint8_t originalPath[48] = {0};
+            if (!TCReadBuffer(ext.data_ptr, originalPath, sizeof(originalPath))) continue;
+            TCExtensionClassNode originalNode = node;
+            uint8_t originalExtensionTail[16] = {0};
+            if (!TCReadBuffer(extPtr + 0x50, originalExtensionTail,
+                              sizeof(originalExtensionTail))) continue;
+            uint64_t originalBucket0 = extSet.type_buckets[0];
 
-        uint8_t pathAndClass[2 + 64] = {0};
-        pathAndClass[0] = '/';
-        pathAndClass[1] = '\0';
-        size_t classLen = strlen(newClass);
-        memcpy(pathAndClass + 2, newClass, classLen + 1);
-        size_t writeLen = 2 + classLen + 1;
-        BOOL ok = TCWriteBufferChecked(ext.data_ptr, pathAndClass, writeLen);
-        if (ok) {
-            uint64_t newClassPtr = ext.data_ptr + 2;
-            uint8_t nodeBytes[0x20] = {0};
-            memcpy(nodeBytes, &node, sizeof(node));
-            memcpy(nodeBytes + 0x10, &newClassPtr, sizeof(newClassPtr));
-            ok = TCWriteBufferChecked(classNodePtr, nodeBytes, sizeof(nodeBytes));
-        }
-        if (ok) {
-            struct stat st = {0};
-            if (stat("/", &st) != 0) {
-                ok = NO;
-            } else {
-                uint8_t tail[16] = {0};
-                tail[0] = 1; // consumed
-                tail[1] = 0x02; // SC_ISSUED
-                uint32_t dev = (uint32_t)st.st_dev;
-                uint64_t ino = (uint64_t)st.st_ino;
-                memcpy(tail + 4, &dev, sizeof(dev));
-                memcpy(tail + 8, &ino, sizeof(ino));
-                ok = TCWriteBufferChecked(extPtr + 0x50, tail, sizeof(tail));
-                if (ok) ok = TCWrite64Checked(extPtr + 0x48, 1); // path_len
+            uint8_t pathAndClass[2 + 64] = {0};
+            pathAndClass[0] = '/';
+            pathAndClass[1] = '\0';
+            size_t classLen = strlen(newClass);
+            memcpy(pathAndClass + 2, newClass, classLen + 1);
+            size_t writeLen = 2 + classLen + 1;
+            BOOL ok = TCWriteBufferChecked(ext.data_ptr, pathAndClass, writeLen);
+            if (ok) {
+                // Update the class_name pointer while preserving the rest of
+                // the zone node.
+                uint64_t newClassPtr = ext.data_ptr + 2;
+                uint8_t nodeBytes[0x20] = {0};
+                memcpy(nodeBytes, &node, sizeof(node));
+                memcpy(nodeBytes + 0x10, &newClassPtr, sizeof(newClassPtr));
+                ok = TCWriteBufferChecked(classNodePtr, nodeBytes, sizeof(nodeBytes));
             }
+            if (ok) {
+                struct stat st = {0};
+                if (stat("/", &st) != 0) {
+                    ok = NO;
+                } else {
+                    uint8_t tail[16] = {0};
+                    tail[0] = 1; // consumed
+                    tail[1] = 0x02; // SC_ISSUED
+                    uint32_t dev = (uint32_t)st.st_dev;
+                    uint64_t ino = (uint64_t)st.st_ino;
+                    memcpy(tail + 4, &dev, sizeof(dev));
+                    memcpy(tail + 8, &ino, sizeof(ino));
+                    ok = TCWriteBufferChecked(extPtr + 0x50, tail, sizeof(tail));
+                    if (ok) ok = TCWrite64Checked(extPtr + 0x48, 1); // path_len
+                }
+            }
+            if (ok) ok = TCWrite64Checked(extSetPtr + 0, classNodePtr);
+            if (!ok) {
+                TCWrite64Checked(extSetPtr + 0, originalBucket0);
+                TCWriteBufferChecked(extPtr + 0x50, originalExtensionTail,
+                                     sizeof(originalExtensionTail));
+                TCWrite64Checked(extPtr + 0x48, ext.path_len);
+                TCWriteBufferChecked(classNodePtr, &originalNode, sizeof(originalNode));
+                TCWriteBufferChecked(ext.data_ptr, originalPath, sizeof(originalPath));
+                if (error) *error = TCSandboxError(4,
+                    @"sandbox extension write verification failed");
+                return NO;
+            }
+            applied = YES;
         }
-        if (ok) ok = TCWrite64Checked(extSetPtr + 0, classNodePtr); // type_buckets[0]
-        if (!ok) {
-            // Best-effort rollback of the fields we touched.
-            TCWrite64Checked(extSetPtr + 0, originalBucket0);
-            TCWriteBufferChecked(extPtr + 0x50, originalExtensionTail,
-                                 sizeof(originalExtensionTail));
-            TCWrite64Checked(extPtr + 0x48, ext.path_len);
-            TCWriteBufferChecked(classNodePtr, &originalNode, sizeof(originalNode));
-            TCWriteBufferChecked(ext.data_ptr, originalPath, sizeof(originalPath));
-            if (error) *error = TCSandboxError(4,
-                @"sandbox extension write verification failed");
-            return NO;
-        }
-        return YES;
     }
+    if (applied) return YES;
     if (error) *error = TCSandboxError(5,
         @"no com.apple.sandbox.container extension found");
     return NO;
@@ -288,12 +296,7 @@ BOOL TCDisableLibraryValidation(pid_t pid, uint64_t procAddress, NSError **error
         return NO;
     }
     uint32_t status = 0;
-    if (csops(pid, TC_CS_OPS_STATUS, &status, sizeof(status)) != 0) {
-        if (error) *error = TCSandboxError(31,
-            [NSString stringWithFormat:@"csops status for pid %d failed (errno %d)",
-                pid, errno]);
-        return NO;
-    }
+    BOOL haveStatus = csops(pid, TC_CS_OPS_STATUS, &status, sizeof(status)) == 0;
     uint64_t procRo = 0;
     if (!TCReadBuffer(procAddress + 0x18, &procRo, sizeof(procRo)) ||
         !TCIsKernelPointer(procRo)) {
@@ -319,22 +322,44 @@ BOOL TCDisableLibraryValidation(pid_t pid, uint64_t procAddress, NSError **error
     uint32_t extra = TC_CS_ENFORCEMENT | TC_CS_PLATFORM_BINARY | TC_CS_PLATFORM_PATH;
     int matchOffset = -1;
     int matches = 0;
-    for (size_t off = 0; off + sizeof(uint32_t) <= scanSize; off += 4) {
-        uint32_t w = 0;
-        memcpy(&w, bytes + off, sizeof(w));
-        if ((w & ~knownMask) != 0) continue;
-        if ((w & TC_CS_VALID) == 0) continue;
-        uint32_t candidateCompare = w | extra;
-        if ((candidateCompare & ~TC_CS_REQUIRE_LV) == (compare & ~TC_CS_REQUIRE_LV)) {
+    if (haveStatus) {
+        for (size_t off = 0; off + sizeof(uint32_t) <= scanSize; off += 4) {
+            uint32_t w = 0;
+            memcpy(&w, bytes + off, sizeof(w));
+            if ((w & ~knownMask) != 0) continue;
+            if ((w & TC_CS_VALID) == 0) continue;
+            uint32_t candidateCompare = w | extra;
+            if ((candidateCompare & ~TC_CS_REQUIRE_LV) == (compare & ~TC_CS_REQUIRE_LV)) {
+                matchOffset = (int)(scanStart + off);
+                matches++;
+            }
+        }
+    }
+    if (!haveStatus || matches == 0) {
+        // csops across processes is restricted on some sandbox profiles.
+        // Fall back to locating the unique valid CS flags word that actually
+        // carries a library-validation bit (Require or Forced LV).
+        matches = 0;
+        matchOffset = -1;
+        for (size_t off = 0; off + sizeof(uint32_t) <= scanSize; off += 4) {
+            uint32_t w = 0;
+            memcpy(&w, bytes + off, sizeof(w));
+            if ((w & ~knownMask) != 0) continue;
+            if ((w & TC_CS_VALID) == 0) continue;
+            if ((w & (TC_CS_REQUIRE_LV | TC_CS_FORCED_LV)) == 0) continue;
             matchOffset = (int)(scanStart + off);
             matches++;
+        }
+        if (matches == 0) {
+            // No LV bit anywhere in the candidate window: nothing to clear.
+            return YES;
         }
     }
     if (matches != 1 || matchOffset < 0) {
         if (error) *error = TCSandboxError(34,
             [NSString stringWithFormat:
-                @"CS flags discovery ambiguous or missing (matches=%d status=0x%x)",
-                matches, status]);
+                @"CS flags discovery ambiguous (matches=%d status=0x%x csops=%d)",
+                matches, status, haveStatus ? 1 : 0]);
         return NO;
     }
     uint32_t current = 0;
@@ -362,6 +387,134 @@ BOOL TCDisableLibraryValidation(pid_t pid, uint64_t procAddress, NSError **error
         (uint32_t)((verify >> shift) & 0xffffffff) != newFlags) {
         if (error) *error = TCSandboxError(37, @"CS flags readback mismatch");
         return NO;
+    }
+    return YES;
+}
+
+static BOOL TCVnodeForFD(int fd, uint64_t *vnodeOut) {
+    TCProcessInfo *selfProc = [TCProcess.shared processForPID:getpid()];
+    if (!selfProc || !TCIsKernelPointer(selfProc.procAddress)) return NO;
+    uint64_t proc = selfProc.procAddress;
+    uint64_t ofilesRaw = 0;
+    // proc->p_fd (embedded filedesc at +0xd0) -> fd_ofiles (+0x28)
+    if (!TCReadBuffer(proc + 0xd0 + 0x28, &ofilesRaw, sizeof(ofilesRaw)))
+        return NO;
+    uint64_t ofiles = TCStripSignedPointer(ofilesRaw);
+    if (!TCIsKernelPointer(ofiles)) return NO;
+    uint64_t fileprocRaw = 0;
+    if (!TCReadBuffer(ofiles + (uint64_t)fd * 8, &fileprocRaw, sizeof(fileprocRaw)))
+        return NO;
+    uint64_t fileproc = TCStripSignedPointer(fileprocRaw);
+    if (!TCIsKernelPointer(fileproc)) return NO;
+    uint64_t fpGlobRaw = 0;
+    if (!TCReadBuffer(fileproc + 0x10, &fpGlobRaw, sizeof(fpGlobRaw))) return NO;
+    uint64_t fpGlob = TCStripSignedPointer(fpGlobRaw);
+    if (!TCIsKernelPointer(fpGlob)) return NO;
+    uint64_t vnodeRaw = 0;
+    if (!TCReadBuffer(fpGlob + 0x38, &vnodeRaw, sizeof(vnodeRaw))) return NO;
+    uint64_t vnode = TCStripSignedPointer(vnodeRaw);
+    if (!TCIsKernelPointer(vnode)) return NO;
+    if (vnodeOut) *vnodeOut = vnode;
+    return YES;
+}
+
+static BOOL TCAPFSModeVerified(uint64_t vnode, const char *path,
+                               uint16_t *modeOut, uint64_t *modeWordOut) {
+    struct stat st = {0};
+    if (stat(path, &st) != 0) return NO;
+    uint64_t fsnode = 0;
+    if (!TCReadBuffer(vnode + 0xe0, &fsnode, sizeof(fsnode)) ||
+        !TCIsKernelPointer(fsnode)) return NO;
+    uint32_t uid = 0, gid = 0;
+    uint16_t mode = 0;
+    if (!TCReadBuffer(fsnode + 0x80, &uid, sizeof(uid)) ||
+        !TCReadBuffer(fsnode + 0x84, &gid, sizeof(gid)) ||
+        !TCReadBuffer(fsnode + 0x88, &mode, sizeof(mode))) return NO;
+    if (uid != st.st_uid || gid != st.st_gid || mode != (uint16_t)(st.st_mode & 0xffff))
+        return NO; // layout mismatch: fail closed and never change the mode
+    uint64_t word = 0;
+    if (!TCReadBuffer(fsnode + 0x88, &word, sizeof(word))) return NO;
+    if (modeOut) *modeOut = mode;
+    if (modeWordOut) *modeWordOut = word;
+    return YES;
+}
+
+BOOL TCAdvancedExecPrepareRootEnvironment(NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // Optional convenience link to the active TweakCore root. /var/mobile is
+    // ownable by the mobile user once the sandbox escape is active.
+    NSString *root = TCVirtualFS.shared.rootPath;
+    if (![root isEqualToString:@"/var/mobile/TweakCore"]) {
+        struct stat st = {0};
+        if (lstat("/var/mobile/TweakCore", &st) != 0 && errno == ENOENT) {
+            if (symlink(root.fileSystemRepresentation,
+                        "/var/mobile/TweakCore") == 0) {
+                [NSFileHandle fileHandleForWritingAtPath:@"/dev/null"];
+            }
+        }
+    }
+    // Real /var/jb link points at the translated fakeroot.
+    struct stat jbSt = {0};
+    if (lstat("/var/jb", &jbSt) == 0) return YES; // already present
+    if (errno != ENOENT) {
+        if (error) *error = TCSandboxError(40, @"could not inspect /var/jb");
+        return NO;
+    }
+    NSString *jbRoot = TCVirtualFS.shared.jbRootPath;
+    [fm createDirectoryAtPath:jbRoot withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    int fd = open("/private/var", O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        if (error) *error = TCSandboxError(41,
+            [NSString stringWithFormat:@"open /private/var failed: %s", strerror(errno)]);
+        return NO;
+    }
+    uint64_t vnode = 0;
+    BOOL gotVnode = TCVnodeForFD(fd, &vnode);
+    close(fd);
+    if (!gotVnode) {
+        if (error) *error = TCSandboxError(42, @"could not resolve /private/var vnode");
+        return NO;
+    }
+    uint16_t originalMode = 0;
+    uint64_t originalWord = 0;
+    if (!TCAPFSModeVerified(vnode, "/private/var", &originalMode, &originalWord)) {
+        if (error) *error = TCSandboxError(43,
+            @"/private/var APFS fsnode layout mismatch (fail closed)");
+        return NO;
+    }
+    uint64_t fsnode = 0;
+    if (!TCReadBuffer(vnode + 0xe0, &fsnode, sizeof(fsnode)) ||
+        !TCIsKernelPointer(fsnode)) {
+        if (error) *error = TCSandboxError(44, @"invalid /private/var fsnode");
+        return NO;
+    }
+    uint16_t writableMode = originalMode | 0777;
+    uint64_t updatedWord = (originalWord & ~UINT64_C(0xffff)) | writableMode;
+    BOOL created = NO;
+    int linkRc = -1;
+    if (TCWrite64Checked(fsnode + 0x88, updatedWord)) {
+        sync();
+        linkRc = symlink(jbRoot.fileSystemRepresentation, "/var/jb");
+        created = (linkRc == 0);
+        // Restore original owner/mode unconditionally.
+        BOOL restored = TCWrite64Checked(fsnode + 0x88, originalWord);
+        sync();
+        if (!restored) {
+            if (error) *error = TCSandboxError(45,
+                @"failed to restore /private/var mode after creating /var/jb");
+            return NO;
+        }
+    }
+    if (!created) {
+        struct stat again = {0};
+        if (lstat("/var/jb", &again) != 0) {
+            if (error) *error = TCSandboxError(46,
+                [NSString stringWithFormat:
+                    @"could not create /var/jb symlink: %s (rc=%d)",
+                    strerror(errno), linkRc]);
+            return NO;
+        }
     }
     return YES;
 }

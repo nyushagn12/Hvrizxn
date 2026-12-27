@@ -14,6 +14,15 @@
 static NSString *TCRootPath(void) {
     const char *env = getenv("TWEAKCORE_ROOT");
     if (env && env[0]) return [NSString stringWithUTF8String:env];
+    Dl_info info = {0};
+    if (dladdr((const void *)&TCRootPath, &info) && info.dli_fname) {
+        NSString *path = [NSString stringWithUTF8String:info.dli_fname];
+        NSString *shims = [path stringByDeletingLastPathComponent];
+        if ([shims.lastPathComponent isEqualToString:@"Shims"]) {
+            NSString *root = [shims stringByDeletingLastPathComponent];
+            if (root.length) return root;
+        }
+    }
     return @"/var/mobile/TweakCore";
 }
 

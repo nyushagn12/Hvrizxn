@@ -2,6 +2,7 @@
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <dlfcn.h>
 
 // Lightweight PreferenceLoader implementation for TweakCore. It exposes
 // bundles listed in /var/jb/Library/PreferenceLoader/Preferences/*.plist in
@@ -10,8 +11,17 @@
 
 static NSString *TCPrefsRootPath(void) {
     const char *env = getenv("TWEAKCORE_ROOT");
-    return env && env[0] ? [NSString stringWithUTF8String:env]
-                         : @"/var/mobile/TweakCore";
+    if (env && env[0]) return [NSString stringWithUTF8String:env];
+    Dl_info info = {0};
+    if (dladdr((const void *)&TCPrefsRootPath, &info) && info.dli_fname) {
+        NSString *path = [NSString stringWithUTF8String:info.dli_fname];
+        NSString *shims = [path stringByDeletingLastPathComponent];
+        if ([shims.lastPathComponent isEqualToString:@"Shims"]) {
+            NSString *root = [shims stringByDeletingLastPathComponent];
+            if (root.length) return root;
+        }
+    }
+    return @"/var/mobile/TweakCore";
 }
 
 static NSDictionary *TCReadPrefEntry(NSString *path) {

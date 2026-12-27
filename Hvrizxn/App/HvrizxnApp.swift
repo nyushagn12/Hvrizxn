@@ -1,17 +1,26 @@
 import SwiftUI
+import Foundation
 
 @main
-struct HvrizxnApp: App {
-    @StateObject private var model = AppModel()
-
-    init() {
-        // A detached watcher invocation runs the same binary with --tc-watcher.
-        // Keep it alive without telemetry or a UI.
+struct HvrizxnLauncher {
+    static func main() {
         if ProcessInfo.processInfo.arguments.contains("--tc-watcher") {
-            TCTweakCoreRunWatcherIfRequested()
-            exit(0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                TCTweakCoreRunWatcherIfRequested()
+            }
+            // No UIApplication in the detached watcher: keep a bare run loop
+            // alive so the process is not managed as a backgrounded scene.
+            while true {
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 60))
+            }
+        } else {
+            HvrizxnApp.main()
         }
     }
+}
+
+struct HvrizxnApp: App {
+    @StateObject private var model = AppModel()
 
     var body: some Scene {
         WindowGroup {

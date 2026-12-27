@@ -685,6 +685,33 @@ struct SileoSettingsTab: View {
                 LazyVStack(spacing: 12) {
                     SileoSectionTitle(title: "TweakCore")
                     VStack(spacing: 0) {
+                        HStack(spacing: 11) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(SileoTheme.accent.opacity(0.18))
+                                    .frame(width: 29, height: 29)
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SileoTheme.accent)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("FastExec (Experimental)")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Text(model.fastExec ? "Faster Terminus fork active" : "Classic Terminus path")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(SileoTheme.tertiaryText)
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { model.fastExec },
+                                set: { model.setFastExec($0) }))
+                                .labelsHidden()
+                                .tint(SileoTheme.accent)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        Divider().background(SileoTheme.stroke)
                         SettingsRow(icon: "cpu", title: "Kernel",
                                     value: model.isExploited ? "Terminus KRW ready" : "Not running",
                                     tint: model.isExploited ? SileoTheme.green : SileoTheme.red)

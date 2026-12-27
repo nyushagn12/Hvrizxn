@@ -6,4 +6,5 @@
 #import "TCKernel.h"
 #import "TCProcess.h"
 #import "TCInjector.h"
+#import "TCFastExec.h"
 #import "TCTrustConverter.h"

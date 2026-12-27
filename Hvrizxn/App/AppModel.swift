@@ -50,6 +50,7 @@ final class AppModel: ObservableObject {
     @Published var repoPackageCounts: [String: Int] = [:]
     @Published var safeMode: Bool = false
     @Published var diagnosticText: String = ""
+    @Published var fastExec: Bool = true
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Hvrizxn",
@@ -69,6 +70,8 @@ final class AppModel: ObservableObject {
 
     init() {
         _ = try? TCVirtualFS.shared().prepareDirectories()
+        TCFastExecReload()
+        fastExec = TCFastExecIsEnabled()
         loadSources()
         refreshInstalled()
         refreshSafeMode()
@@ -99,6 +102,18 @@ final class AppModel: ObservableObject {
                 self.appendLog("Self-test: \(response.replacingOccurrences(of: "\n", with: " "))")
             }
         }
+    }
+
+    func setFastExec(_ enabled: Bool) {
+        fastExec = enabled
+        TCFastExecSetEnabled(enabled)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watcher = TCWatcher.shared()
+            if watcher.tcEnsureRunning() {
+                _ = watcher.tcSend(enabled ? "BACKEND FAST" : "BACKEND CLASSIC")
+            }
+        }
+        appendLog("Backend: \(enabled ? "FastExec (experimental)" : "Terminus classic")")
     }
 
     func refreshSafeMode() {
@@ -188,6 +203,7 @@ final class AppModel: ObservableObject {
         isExploiting = true
         lastError = nil
         statusText = "Running Terminus exploit…"
+        appendLog("Backend: \(TCFastExecIsEnabled() ? "FastExec (experimental)" : "Terminus classic")")
         appendLog("Starting TweakCore watcher…")
         DispatchQueue.global(qos: .userInitiated).async {
             let watcher = TCWatcher.shared()
@@ -642,8 +658,9 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
-            // Dry-run validates archive/tar/env before touching live storage.
-            if TCDeb.shared().tcSimulate(installPath) == nil {
+            // Classic Terminus keeps the extra dry-run; FastExec goes straight
+            // to the transactional installer (which validates and rolls back).
+            if !TCFastExecIsEnabled() && TCDeb.shared().tcSimulate(installPath) == nil {
                 let simError = TCDeb.shared().lastSimpleError
                 DispatchQueue.main.async {
                     completion(.failure(NSError(domain: "Hvrizxn", code: 3,

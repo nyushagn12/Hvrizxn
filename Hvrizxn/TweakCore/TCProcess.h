@@ -22,6 +22,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable TCProcessInfo *)processNamed:(NSString *)name;
 - (NSArray<TCProcessInfo *> *)mobileProcesses;
 - (BOOL)isAllowedTarget:(TCProcessInfo *)process;
+- (void)populateMetadataForProcess:(TCProcessInfo *)process;
+- (void)invalidateProcessCache;
 @end
 
 NS_ASSUME_NONNULL_END

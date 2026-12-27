@@ -7,6 +7,8 @@
 #import "duo_worker_io.h"
 #import "krw.h"
 #import "TCTrustConverter.h"
+#import "TCFastExec.h"
+#import "TCSandbox.h"
 extern void TCTweakCoreWatcherLog(NSString *line);
 #import <signal.h>
 #import <dispatch/dispatch.h>
@@ -14,8 +16,14 @@ extern void TCTweakCoreWatcherLog(NSString *line);
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
+#import <pthread.h>
 
 extern int proc_pidpath(int, void *, uint32_t);
+
+static NSMutableSet<NSString *> *gTCSignedShimPaths;
+static NSString *gTCCompatAliasRoot;
+static NSMutableSet<NSNumber *> *gTCSandboxPatchedPIDs;
+static pthread_mutex_t gTCShimCacheLock = PTHREAD_MUTEX_INITIALIZER;
 
 static NSError *TCInjectError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:@"TweakCore.Inject" code:code
@@ -54,6 +62,8 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         [executables containsObject:proc.name]) return YES;
     NSArray *bundles = filter[@"Bundles"];
     if ([bundles isKindOfClass:NSArray.class]) {
+        if (!proc.executablePath.length || !proc.bundleIdentifier.length)
+            [TCProcess.shared populateMetadataForProcess:proc];
         NSString *bundleID = proc.bundleIdentifier;
         if (!bundleID.length) {
             NSString *execPath = proc.executablePath ?: [self executablePathForPID:proc.pid];
@@ -86,16 +96,28 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
             [fm copyItemAtPath:inBundle toPath:dest error:nil];
         }
     }
+    pthread_mutex_lock(&gTCShimCacheLock);
+    if (!gTCSignedShimPaths) gTCSignedShimPaths = [NSMutableSet set];
+    BOOL cached = [gTCSignedShimPaths containsObject:dest];
+    pthread_mutex_unlock(&gTCShimCacheLock);
     if ([fm fileExistsAtPath:dest] && TCTrustInspectDylib(dest)) {
+        if (TCFastExecIsEnabled() && cached) return dest;
         NSError *verifyError = nil;
-        if (!TCTrustVerifyDylib(dest, &verifyError)) {
+        BOOL verified = cached || TCTrustVerifyDylib(dest, &verifyError);
+        if (!verified) {
             NSError *signError = nil;
-            if (!TCTrustConvertDylib(dest, &signError)) {
+            verified = TCTrustConvertDylib(dest, &signError);
+            if (!verified) {
                 if (TCTweakCoreWatcherLog)
                     TCTweakCoreWatcherLog([NSString stringWithFormat:
                         @"Could not sign shim %@: %@", name,
                         signError.localizedDescription ?: @"unknown"]);
             }
+        }
+        if (verified) {
+            pthread_mutex_lock(&gTCShimCacheLock);
+            [gTCSignedShimPaths addObject:dest];
+            pthread_mutex_unlock(&gTCShimCacheLock);
         }
     }
     return dest;
@@ -105,6 +127,14 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *compat = [self shimPathNamed:@"TweakCoreCompat.dylib"];
     if (![fm fileExistsAtPath:compat]) return;
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCShimCacheLock);
+        BOOL sameRoot = [gTCCompatAliasRoot isEqualToString:TCVirtualFS.shared.rootPath];
+        pthread_mutex_unlock(&gTCShimCacheLock);
+        if (sameRoot && [fm fileExistsAtPath:
+                [TCVirtualFS.shared.jbRootPath stringByAppendingPathComponent:
+                    @"usr/lib/libsubstrate.dylib"]]) return;
+    }
     NSString *jbLib = [TCVirtualFS.shared.jbRootPath
         stringByAppendingPathComponent:@"usr/lib"];
     [fm createDirectoryAtPath:jbLib withIntermediateDirectories:YES
@@ -142,6 +172,9 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         [fm removeItemAtPath:substrate error:nil];
         [fm copyItemAtPath:compat toPath:substrate error:nil];
     }
+    pthread_mutex_lock(&gTCShimCacheLock);
+    gTCCompatAliasRoot = TCVirtualFS.shared.rootPath;
+    pthread_mutex_unlock(&gTCShimCacheLock);
 }
 
 - (BOOL)performBatchInjection:(NSArray<NSString *> *)paths
@@ -186,6 +219,26 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     // active. Close our outer session first and serialize every other KRW
     // user behind the recursive lock for the whole Duo operation.
     TCKRWLock();
+    @autoreleasepool {
+        pthread_mutex_lock(&gTCShimCacheLock);
+        if (!gTCSandboxPatchedPIDs) gTCSandboxPatchedPIDs = [NSMutableSet set];
+        BOOL already = [gTCSandboxPatchedPIDs containsObject:@(pid)];
+        pthread_mutex_unlock(&gTCShimCacheLock);
+        if (!already) {
+            NSError *sbError = nil;
+            if (proc.procAddress && TCSandboxGrantRootAccessToProc(proc.procAddress, &sbError)) {
+                pthread_mutex_lock(&gTCShimCacheLock);
+                [gTCSandboxPatchedPIDs addObject:@(pid)];
+                pthread_mutex_unlock(&gTCShimCacheLock);
+                if (logBlock) logBlock([NSString stringWithFormat:
+                    @"Sandbox root access granted to %@ (%d)", proc.name, pid]);
+            } else if (logBlock) {
+                logBlock([NSString stringWithFormat:
+                    @"Sandbox root grant to %@: %@", proc.name,
+                    sbError.localizedDescription ?: @"failed"]);
+            }
+        }
+    }
     [kernel prepareDuoSession];
     RCDuoWorkerIOPrepareLocalToken();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -362,6 +415,8 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
 
 - (BOOL)hasMatchingTweakForProcess:(TCProcessInfo *)proc {
     if (!proc || ![TCProcess.shared isAllowedTarget:proc]) return NO;
+    if (!proc.executablePath.length || !proc.bundleIdentifier.length)
+        [TCProcess.shared populateMetadataForProcess:proc];
     if (![proc.name isEqualToString:@"SpringBoard"] &&
         ![proc.name isEqualToString:@"Preferences"]) {
         NSString *path = proc.executablePath;

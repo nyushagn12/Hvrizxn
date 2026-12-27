@@ -1,0 +1,17 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Kernel-level sandbox extension escape for mobile processes (ported from
+/// Cyanide's confirmed on-device technique). It rewrites the target process's
+/// own sandbox extension set so the target can read TweakCore's fakeroot even
+/// when the app and target have different data containers.
+/// Only kernel pointers are validated before any write; failures are
+/// fail-closed and never touch ucred identity fields or SPTM state.
+FOUNDATION_EXPORT BOOL TCSandboxEscapeSelf(NSError **error);
+FOUNDATION_EXPORT BOOL TCSandboxGrantRootAccessToProc(uint64_t procAddress,
+                                                      NSError **error);
+FOUNDATION_EXPORT BOOL TCSandboxGrantRootAccessToPID(pid_t pid,
+                                                     NSError **error);
+
+NS_ASSUME_NONNULL_END

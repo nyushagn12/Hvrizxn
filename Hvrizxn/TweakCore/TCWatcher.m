@@ -5,6 +5,8 @@
 #import "TCInjector.h"
 #import "TCDeb.h"
 #import "TCTrustConverter.h"
+#import "TCFastExec.h"
+#import "TCSandbox.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
@@ -40,6 +42,7 @@ static _Atomic int gTCClientCount = 0;
 static time_t gTCWatcherStartTime = 0;
 static _Atomic pid_t gTCLastSpringBoardPID = 0;
 static BOOL TCWatcherSafeModeEnabled(void);
+static _Atomic BOOL gTCSelfSandboxPatched = NO;
 
 static void TCLogInit(void) {
     gTCWatcherLogPath = [TCVirtualFS.shared.rootPath
@@ -173,6 +176,18 @@ static NSString *TCWatcherStatusLine(void) {
         getpid(), (long)(time(NULL) - gTCWatcherStartTime)];
 }
 
+static void TCWatcherEscapeSelfSandbox(void) {
+    if (atomic_exchange(&gTCSelfSandboxPatched, YES)) return;
+    NSError *error = nil;
+    if (TCSandboxEscapeSelf(&error)) {
+        TCTweakCoreWatcherLog(@"Sandbox self-escape active (root read/write)");
+    } else {
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"Sandbox self-escape unavailable: %@",
+            error.localizedDescription ?: @"unknown"]);
+    }
+}
+
 static BOOL TCWatcherEnsureKernel(NSError **error) {
     TCKernel *k = TCKernel.shared;
     if (k.ready) return YES;
@@ -182,6 +197,7 @@ static BOOL TCWatcherEnsureKernel(NSError **error) {
         if (error) *error = startError;
         return NO;
     }
+    TCWatcherEscapeSelfSandbox();
     NSError *hookError = nil;
     if (![TCInjector.shared ensureSpringBoardHook:&hookError])
         TCTweakCoreWatcherLog([NSString stringWithFormat:
@@ -204,11 +220,22 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         return data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
                     : @"";
     }
+    if ([trimmed hasPrefix:@"BACKEND "]) {
+        NSString *arg = [[trimmed substringFromIndex:8]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        BOOL fast = [arg caseInsensitiveCompare:@"FAST"] == NSOrderedSame ||
+                    [arg caseInsensitiveCompare:@"FASTEXEC"] == NSOrderedSame;
+        TCFastExecSetEnabled(fast);
+        TCTweakCoreWatcherLog([NSString stringWithFormat:
+            @"Backend switched to %@", TCFastExecBackendName()]);
+        return [NSString stringWithFormat:@"OK backend=%@", TCFastExecBackendName()];
+    }
     if ([trimmed isEqualToString:@"SELFTEST"]) {
         NSMutableString *out = [NSMutableString stringWithString:@"OK\n"];
         TCKernel *k = TCKernel.shared;
-        [out appendFormat:@"kernel_ready=%d profile=%@ slide=0x%llx base=0x%llx\n",
-            k.ready, k.profileIdentifier ?: @"none", k.kernelSlide, k.kernelBase];
+        [out appendFormat:@"backend=%@ kernel_ready=%d profile=%@ slide=0x%llx base=0x%llx\n",
+            TCFastExecBackendName(), k.ready, k.profileIdentifier ?: @"none",
+            k.kernelSlide, k.kernelBase];
         TCVirtualFS *vfs = TCVirtualFS.shared;
         BOOL writable = [NSFileManager.defaultManager isWritableFileAtPath:vfs.rootPath];
         [out appendFormat:@"root=%@ real_system_path=%d writable=%d\n",
@@ -253,6 +280,7 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
+        TCWatcherEscapeSelfSandbox();
         NSError *hookError = nil;
         TCProcessInfo *sbNow = [TCProcess.shared processNamed:@"SpringBoard"];
         if (sbNow) atomic_store(&gTCLastSpringBoardPID, sbNow.pid);

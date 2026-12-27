@@ -1,5 +1,7 @@
 #import "TCProcess.h"
 #import "TCKernel.h"
+#import "TCFastExec.h"
+#import <pthread.h>
 #import <limits.h>
 #import <string.h>
 
@@ -41,6 +43,11 @@ typedef struct {
 
 @implementation TCProcessInfo
 @end
+
+static NSArray<TCProcessInfo *> *gTCProcCache;
+static CFAbsoluteTime gTCProcCacheTime;
+static NSMutableDictionary<NSNumber *, NSDictionary<NSString *, NSString *> *> *gTCMetaCache;
+static pthread_mutex_t gTCProcCacheLock = PTHREAD_MUTEX_INITIALIZER;
 
 @implementation TCProcess
 
@@ -107,7 +114,44 @@ typedef struct {
     return (uid_t)-1;
 }
 
+- (void)invalidateProcessCache {
+    pthread_mutex_lock(&gTCProcCacheLock);
+    gTCProcCache = nil;
+    gTCProcCacheTime = 0;
+    pthread_mutex_unlock(&gTCProcCacheLock);
+}
+
+- (void)populateMetadataForProcess:(TCProcessInfo *)process {
+    if (!process || process.pid <= 1) return;
+    if (process.executablePath.length && process.bundleIdentifier.length) return;
+    pthread_mutex_lock(&gTCProcCacheLock);
+    if (!gTCMetaCache) gTCMetaCache = [NSMutableDictionary dictionary];
+    NSDictionary *cached = gTCMetaCache[@(process.pid)];
+    pthread_mutex_unlock(&gTCProcCacheLock);
+    NSString *path = cached[@"path"];
+    NSString *bundle = cached[@"bundle"];
+    if (!path) {
+        path = [self executablePathForPID:process.pid] ?: @"";
+        bundle = [self bundleIDForPID:process.pid] ?: @"";
+        pthread_mutex_lock(&gTCProcCacheLock);
+        gTCMetaCache[@(process.pid)] = @{@"path": path, @"bundle": bundle};
+        pthread_mutex_unlock(&gTCProcCacheLock);
+    }
+    process.executablePath = path;
+    process.bundleIdentifier = bundle;
+}
+
 - (NSArray<TCProcessInfo *> *)mobileProcesses {
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCProcCacheLock);
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (gTCProcCache && now - gTCProcCacheTime < 0.75) {
+            NSArray *cached = gTCProcCache;
+            pthread_mutex_unlock(&gTCProcCacheLock);
+            return cached;
+        }
+        pthread_mutex_unlock(&gTCProcCacheLock);
+    }
     NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
     TCKernel *kernel = TCKernel.shared;
     uint64_t head = self.allprocAddress;
@@ -122,13 +166,17 @@ typedef struct {
             info.taskAddress = proc + kProcTaskOffset;
             info.name = [self nameAtProc:proc];
             info.uid = [self uidForPID:(pid_t)pid proc:proc];
-            info.executablePath = [self executablePathForPID:(pid_t)pid];
-            info.bundleIdentifier = [self bundleIDForPID:(pid_t)pid];
             if ([self isAllowedTarget:info]) [out addObject:info];
         }
         uint64_t next = [kernel read64OrZero:proc + kProcNextOffset];
         if (!next || next == proc) break;
         proc = next;
+    }
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCProcCacheLock);
+        gTCProcCache = [out copy];
+        gTCProcCacheTime = CFAbsoluteTimeGetCurrent();
+        pthread_mutex_unlock(&gTCProcCacheLock);
     }
     return out;
 }

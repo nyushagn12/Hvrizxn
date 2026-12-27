@@ -43,4 +43,16 @@ FOUNDATION_EXPORT BOOL TCAdvancedExecHasRealRoot(void);
 /// none, self-ucred, launchd-ucred, or launchd-helper.
 FOUNDATION_EXPORT NSString *TCAdvancedExecRootChainMode(void);
 
+/// AdvancedExec Stage 3 privileged file helpers executed inside launchd
+/// (pid 1, uid 0, unsandboxed) through the Duo RemoteCall executor.
+FOUNDATION_EXPORT BOOL TCAdvancedExecRootCreateSymlink(NSString *targetPath,
+                                                        NSString *linkPath,
+                                                        NSError **error);
+FOUNDATION_EXPORT BOOL TCAdvancedExecRootEnsureDirectory(NSString *path,
+                                                         uint32_t mode,
+                                                         NSError **error);
+FOUNDATION_EXPORT BOOL TCAdvancedExecRootWriteFile(NSString *path,
+                                                   NSData *data,
+                                                   NSError **error);
+
 NS_ASSUME_NONNULL_END

@@ -82,7 +82,7 @@ static const uint64_t kDuoUserVAMask = 0x7fffffffffULL;
 static pid_t gTCTargetPIDOverride = -1;
 static char gTCTargetExpectedName[64];
 void TCSetDuoInjectionTarget(pid_t pid, const char *name) {
-    gTCTargetPIDOverride = pid > 1 ? pid : -1;
+    gTCTargetPIDOverride = pid >= 1 ? pid : -1;
     if (name && name[0]) {
         strlcpy(gTCTargetExpectedName, name, sizeof(gTCTargetExpectedName));
     } else {

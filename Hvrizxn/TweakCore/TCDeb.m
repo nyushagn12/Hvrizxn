@@ -598,9 +598,33 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
     return p;
 }
 
+static NSArray<TCDebPackage *> *gTCInstalledCache;
+static double gTCInstalledCacheMtime;
+static pthread_mutex_t gTCInstalledCacheLock = PTHREAD_MUTEX_INITIALIZER;
+
+- (void)invalidateInstalledCache {
+    pthread_mutex_lock(&gTCInstalledCacheLock);
+    gTCInstalledCache = nil;
+    gTCInstalledCacheMtime = 0;
+    pthread_mutex_unlock(&gTCInstalledCacheLock);
+}
+
 - (NSArray<TCDebPackage *> *)installedPackages {
-    NSArray *raw = [NSArray arrayWithContentsOfFile:
-        TCVirtualFS.shared.installedPlistPath];
+    NSString *installedPath = TCVirtualFS.shared.installedPlistPath;
+    struct stat ist = {0};
+    double mtime = stat(installedPath.fileSystemRepresentation, &ist) == 0
+        ? ist.st_mtimespec.tv_sec + ist.st_mtimespec.tv_nsec / 1e9 : 0;
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCInstalledCacheLock);
+        if (gTCInstalledCache && mtime != 0 && mtime == gTCInstalledCacheMtime) {
+            NSArray *cached = gTCInstalledCache;
+            pthread_mutex_unlock(&gTCInstalledCacheLock);
+            [TCFastExecRecordMetric(@"installed.cache.hit", 1)];
+            return cached;
+        }
+        pthread_mutex_unlock(&gTCInstalledCacheLock);
+    }
+    NSArray *raw = [NSArray arrayWithContentsOfFile:installedPath];
     NSMutableArray<TCDebPackage *> *out = [NSMutableArray array];
     for (NSDictionary *dict in raw) {
         if (![dict isKindOfClass:NSDictionary.class]) continue;
@@ -621,6 +645,13 @@ static NSArray<NSString *> *TCParseDependencyNames(NSString *field) {
         p.installedFiles = dict[@"files"] ?: @[];
         p.remoteScripts = dict[@"remoteScripts"] ?: @[];
         [out addObject:p];
+    }
+    if (TCFastExecIsEnabled()) {
+        pthread_mutex_lock(&gTCInstalledCacheLock);
+        gTCInstalledCache = [out copy];
+        gTCInstalledCacheMtime = mtime;
+        pthread_mutex_unlock(&gTCInstalledCacheLock);
+        [TCFastExecRecordMetric(@"installed.cache.miss", 1)];
     }
     return out;
 }
@@ -977,6 +1008,7 @@ static pthread_mutex_t gTCTweaksCacheLock = PTHREAD_MUTEX_INITIALIZER;
     }
     if (!replaced) [installed addObject:record];
     [installed writeToFile:TCVirtualFS.shared.installedPlistPath atomically:YES];
+    [self invalidateInstalledCache];
     if (logBlock) logBlock([NSString stringWithFormat:
         @"Installed %@ (%lu file(s), %lu tweak dylib(s))",
         pkg.name, (unsigned long)installedFiles.count,
@@ -1062,6 +1094,7 @@ static pthread_mutex_t gTCTweaksCacheLock = PTHREAD_MUTEX_INITIALIZER;
     }
     [installed removeObjectAtIndex:idx];
     [installed writeToFile:TCVirtualFS.shared.installedPlistPath atomically:YES];
+    [self invalidateInstalledCache];
     return YES;
 }
 
